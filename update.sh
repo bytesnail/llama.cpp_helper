@@ -1058,7 +1058,7 @@ main() {
     # 文件锁在参数解析之后获取（--help/--version 不受锁占用影响）
     llama_acquire_lock || llama_die "无法获取文件锁"
     llama_activate_conda  # 激活 conda 环境（确保 python3/git 等可用）
-    _ensure_source_repo   # 首次使用：目录缺失/为空时自动克隆（持锁状态下）
+    _ensure_source_repo "$REPO_URL"   # 首次使用：目录缺失/为空时自动克隆（持锁状态下）
     _normalize_src_path
     _check_local_repo
     _resolve_target "$target_version" "$include_prerelease"
