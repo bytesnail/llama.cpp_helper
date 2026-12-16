@@ -5,6 +5,12 @@
 # 不是测试文件）。提供：临时目录隔离、最小 git 仓库、mock/stub 构造器。
 # ============================================================
 
+# 隔离调用者的 BASH_ENV：用户可能在 BASH_ENV（如 ~/.bash_env）注册 conda
+# 等 shell hook，嵌套 `bash -c` 在测试 unset CONDA_PREFIX 后会重新执行真实
+# conda 初始化，覆盖用例构造的 mock conda。只移除 BASH_ENV，不动其余 conda
+# 变量，也不修改用户 shell 配置。
+unset BASH_ENV
+
 # Usage: _setup_tmpdir
 # 每个测试前调用（setup()）：创建独立临时目录，在其中构造最小 git 仓库
 # 并 export LLAMA_CPP_SRC 指向它（覆盖 config.sh 的默认生产路径），
