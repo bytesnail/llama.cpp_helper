@@ -31,7 +31,7 @@ BUILD_DIR="${BUILD_DIR:-${LLAMA_CPP_SRC}/build}"
 BUILD_BIN_DIR="${BUILD_BIN_DIR:-${BUILD_DIR}/bin}"
 BUILD_STAMP="${BUILD_STAMP:-${BUILD_DIR}/.build-stamp}"
 
-# UI 资产缓存目录：build.sh 按源码 HEAD 键控快照 build/tools/ui 的
+# UI 资产缓存目录：build.sh 按源码 HEAD 键控快照 build/<ui 相对目录> 的
 # provisioning 产物（dist.tar.gz / .ui-stamp / dist 解压树），全量清理后
 # 预放置回去——llama.cpp 的 UI provisioning 读到匹配 stamp 即完全跳过 HF
 # 下载。动机：us.aws.cdn.hf.co（xet CDN）直连劣化是链路常态（见
@@ -40,6 +40,8 @@ BUILD_STAMP="${BUILD_STAMP:-${BUILD_DIR}/.build-stamp}"
 # 默认锚定本项目根（从 config.sh 自身位置派生，与 LLAMA_CPP_SRC 布局
 # 无关）：生产/PR 环境共用一份（pr_env.sh 注入隔离源码路径也不改变缓存
 # 位置）、按源码 HEAD 天然隔离、不随 update.sh 清理 build 目录而丢失。
+# ui 相对目录由 build.sh 按源码布局探测（llama.cpp v1.2.0 起为
+# ui/apps/chat，旧版本为 tools/ui）。
 # 项目内未跟踪目录由 .gitignore 屏蔽（注意 git clean -xfd 仍会删，见 README）。
 LLAMA_UI_ASSET_CACHE_DIR="${LLAMA_UI_ASSET_CACHE_DIR:-${_llama_config_dir}/.cache/ui-assets}"
 unset _llama_config_dir _llama_parent_dir

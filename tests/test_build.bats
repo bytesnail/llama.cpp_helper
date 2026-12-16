@@ -178,20 +178,52 @@ load test_helper
     [ "$output" = "${path_dir}/g++" ]
 }
 
-# --- UI 资产缓存 ------------------------------------------------
-# 契约：provisioning 成功（.ui-stamp 存在）后把 build/tools/ui 三项产物
-# 快照进 LLAMA_UI_ASSET_CACHE_DIR/<HEAD>/；全量清理后预放置回去，使
-# provisioning 走 stamp 匹配的离线快路径。
-
-@test "_ui_asset_cache_save snapshots stamped tools/ui keyed by HEAD" {
+# --- UI 资产目录探测 --------------------------------------------
+@test "_ui_asset_rel_dir detects v1.2.0 ui/apps/chat layout" {
     _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
+
+    run _ui_asset_rel_dir
+    [ "$status" -eq 0 ]
+    [ "$output" = "ui/apps/chat" ]
+}
+
+@test "_ui_asset_rel_dir detects legacy tools/ui layout" {
+    _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/tools/ui"
+    touch "${LLAMA_CPP_SRC}/tools/ui/CMakeLists.txt"
+
+    run _ui_asset_rel_dir
+    [ "$status" -eq 0 ]
+    [ "$output" = "tools/ui" ]
+}
+
+@test "_ui_asset_rel_dir fails when no UI build system present" {
+    _load_build
+
+    run _ui_asset_rel_dir
+    [ "$status" -ne 0 ]
+    [ -z "$output" ]
+}
+
+# --- UI 资产缓存 ------------------------------------------------
+# 契约：provisioning 成功（.ui-stamp 存在）后把 ${BUILD_DIR}/<ui_rel_dir>
+# 三项产物快照进 LLAMA_UI_ASSET_CACHE_DIR/<HEAD>/；全量清理后预放置回去，
+# 使 provisioning 走 stamp 匹配的离线快路径。v1.2.0 起 <ui_rel_dir> 为
+# ui/apps/chat，旧版本为 tools/ui——由源码树实际布局探测。
+
+@test "_ui_asset_cache_save snapshots stamped ui/apps/chat keyed by HEAD" {
+    _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
     export LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache"
     local head
     head=$(git -C "$LLAMA_CPP_SRC" rev-parse HEAD)
-    mkdir -p "${BUILD_DIR}/tools/ui/dist"
-    echo "fake-archive" > "${BUILD_DIR}/tools/ui/dist.tar.gz"
-    printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/tools/ui/.ui-stamp"
-    echo '<html>' > "${BUILD_DIR}/tools/ui/dist/index.html"
+    mkdir -p "${BUILD_DIR}/ui/apps/chat/dist"
+    echo "fake-archive" > "${BUILD_DIR}/ui/apps/chat/dist.tar.gz"
+    printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/ui/apps/chat/.ui-stamp"
+    echo '<html>' > "${BUILD_DIR}/ui/apps/chat/dist/index.html"
 
     _ui_asset_cache_save
     [[ -f "${LLAMA_UI_ASSET_CACHE_DIR}/${head}/dist.tar.gz" ]]
@@ -201,11 +233,13 @@ load test_helper
 
 @test "_ui_asset_cache_save skips when provisioning stamp missing" {
     _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
     export LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache"
     local head
     head=$(git -C "$LLAMA_CPP_SRC" rev-parse HEAD)
-    mkdir -p "${BUILD_DIR}/tools/ui"
-    echo "partial" > "${BUILD_DIR}/tools/ui/dist.tar.gz"
+    mkdir -p "${BUILD_DIR}/ui/apps/chat"
+    echo "partial" > "${BUILD_DIR}/ui/apps/chat/dist.tar.gz"
 
     _ui_asset_cache_save
     [[ ! -e "${LLAMA_UI_ASSET_CACHE_DIR}/${head}" ]]
@@ -216,12 +250,14 @@ load test_helper
     # 只要求 stamp + dist/index.html，半份 dist 入缓存会让下次构建以"完整"
     # 假象跳过下载并静默嵌入缺资产的 UI。判据与上游 ui-assets.cmake 一致。
     _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
     export LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache"
     local head
     head=$(git -C "$LLAMA_CPP_SRC" rev-parse HEAD)
-    mkdir -p "${BUILD_DIR}/tools/ui/dist"
-    echo "fake-archive" > "${BUILD_DIR}/tools/ui/dist.tar.gz"
-    printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/tools/ui/.ui-stamp"
+    mkdir -p "${BUILD_DIR}/ui/apps/chat/dist"
+    echo "fake-archive" > "${BUILD_DIR}/ui/apps/chat/dist.tar.gz"
+    printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/ui/apps/chat/.ui-stamp"
     # dist 存在但没有 index.html
 
     _ui_asset_cache_save
@@ -232,13 +268,15 @@ load test_helper
     # 契约：快照先写 <cache>.tmp.$$，成功后整目录换名——不存在"半份快照"
     # 直接落进正式缓存目录的窗口；cp 失败时临时目录必须被清理
     _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
     export LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache"
     local head
     head=$(git -C "$LLAMA_CPP_SRC" rev-parse HEAD)
-    mkdir -p "${BUILD_DIR}/tools/ui/dist"
-    echo "fake-archive" > "${BUILD_DIR}/tools/ui/dist.tar.gz"
-    printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/tools/ui/.ui-stamp"
-    echo '<html>' > "${BUILD_DIR}/tools/ui/dist/index.html"
+    mkdir -p "${BUILD_DIR}/ui/apps/chat/dist"
+    echo "fake-archive" > "${BUILD_DIR}/ui/apps/chat/dist.tar.gz"
+    printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/ui/apps/chat/.ui-stamp"
+    echo '<html>' > "${BUILD_DIR}/ui/apps/chat/dist/index.html"
 
     _ui_asset_cache_save
     local leftovers=0
@@ -250,6 +288,8 @@ load test_helper
 
 @test "_ui_asset_cache_restore pre-places cached snapshot into build tree" {
     _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
     export LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache"
     local head
     head=$(git -C "$LLAMA_CPP_SRC" rev-parse HEAD)
@@ -262,37 +302,41 @@ load test_helper
     run _ui_asset_cache_restore
     [ "$status" -eq 0 ]
     [[ "$output" =~ "缓存命中" ]]
-    [[ -f "${BUILD_DIR}/tools/ui/dist.tar.gz" ]]
-    [[ -f "${BUILD_DIR}/tools/ui/.ui-stamp" ]]
-    [[ -f "${BUILD_DIR}/tools/ui/dist/index.html" ]]
+    [[ -f "${BUILD_DIR}/ui/apps/chat/dist.tar.gz" ]]
+    [[ -f "${BUILD_DIR}/ui/apps/chat/.ui-stamp" ]]
+    [[ -f "${BUILD_DIR}/ui/apps/chat/dist/index.html" ]]
 }
 
 @test "_ui_asset_cache_restore is a no-op on cache miss" {
     _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
     export LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache"
 
     run _ui_asset_cache_restore
     [ "$status" -eq 0 ]
     [[ "$output" != *"缓存命中"* ]]
-    # 未命中不得产生副作用（不创建 build/tools/ui）
-    [[ ! -e "${BUILD_DIR}/tools/ui" ]]
+    # 未命中不得产生副作用（不创建 build/ui/apps/chat）
+    [[ ! -e "${BUILD_DIR}/ui/apps/chat" ]]
 }
 
 @test "UI asset cache round-trip survives build dir wipe" {
     _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
     export LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache"
-    mkdir -p "${BUILD_DIR}/tools/ui/dist"
-    echo "fake-archive" > "${BUILD_DIR}/tools/ui/dist.tar.gz"
-    printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/tools/ui/.ui-stamp"
-    echo '<html>' > "${BUILD_DIR}/tools/ui/dist/index.html"
+    mkdir -p "${BUILD_DIR}/ui/apps/chat/dist"
+    echo "fake-archive" > "${BUILD_DIR}/ui/apps/chat/dist.tar.gz"
+    printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/ui/apps/chat/.ui-stamp"
+    echo '<html>' > "${BUILD_DIR}/ui/apps/chat/dist/index.html"
 
     _ui_asset_cache_save
     rm -rf "${BUILD_DIR}"
     _ui_asset_cache_restore
 
-    [[ -f "${BUILD_DIR}/tools/ui/dist.tar.gz" ]]
-    [[ -f "${BUILD_DIR}/tools/ui/.ui-stamp" ]]
-    [[ -f "${BUILD_DIR}/tools/ui/dist/index.html" ]]
+    [[ -f "${BUILD_DIR}/ui/apps/chat/dist.tar.gz" ]]
+    [[ -f "${BUILD_DIR}/ui/apps/chat/.ui-stamp" ]]
+    [[ -f "${BUILD_DIR}/ui/apps/chat/dist/index.html" ]]
 }
 
 @test "_warn_ui_not_embedded warns when UI build system exists but stamp missing" {
@@ -328,6 +372,33 @@ load test_helper
     touch "${LLAMA_CPP_SRC}/tools/ui/CMakeLists.txt" \
         "${LLAMA_CPP_SRC}/tools/ui/dist/index.html"
 
+    run _warn_ui_not_embedded
+    [ "$status" -eq 0 ]
+    [[ -z "$output" ]]
+}
+
+@test "_warn_ui_not_embedded warns on v1.2.0 ui/apps/chat layout when stamp missing" {
+    _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat" "${BUILD_DIR}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
+
+    run _warn_ui_not_embedded
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Web UI 未嵌入" ]]
+}
+
+@test "_warn_ui_not_embedded silent on v1.2.0 layout for stamp or source dist" {
+    _load_build
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat" "${BUILD_DIR}/ui/apps/chat"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt" "${BUILD_DIR}/ui/apps/chat/.ui-stamp"
+
+    run _warn_ui_not_embedded
+    [ "$status" -eq 0 ]
+    [[ -z "$output" ]]
+
+    rm -f "${BUILD_DIR}/ui/apps/chat/.ui-stamp"
+    mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat/dist"
+    touch "${LLAMA_CPP_SRC}/ui/apps/chat/dist/index.html"
     run _warn_ui_not_embedded
     [ "$status" -eq 0 ]
     [[ -z "$output" ]]
