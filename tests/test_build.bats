@@ -139,6 +139,45 @@ load test_helper
     [[ "$COMPILER_PATH" == "${LLAMA_HOST_TOOLCHAIN_BIN}:/opt/custom-tools" ]]
 }
 
+@test "_resolve_host_compiler prefers LLAMA_HOST_TOOLCHAIN_BIN over PATH" {
+    # 回归：新 conda env（cuda-compiler 依赖链）在 env bin 提供裸名 gcc/g++
+    # 符号链接并置于 PATH 前，光靠 command -v 会选中 conda 交叉编译器，
+    # 导致 CMake FindBLAS 搜库架构错位找不到系统 OpenBLAS，且 nvcc 与
+    # C/C++ 编译使用不同 host 编译器。host 工具链目录存在时必须优先。
+    local host_dir="${TEST_TMPDIR}/host_tc"
+    local path_dir="${TEST_TMPDIR}/path_tc"
+    mkdir -p "$host_dir" "$path_dir"
+    _make_stub_exec "${host_dir}/gcc"
+    _make_stub_exec "${host_dir}/g++"
+    _make_stub_exec "${path_dir}/gcc"
+    _make_stub_exec "${path_dir}/g++"
+
+    run bash -c "
+        export LLAMA_HOST_TOOLCHAIN_BIN='${host_dir}'
+        export PATH='${path_dir}':\"\$PATH\"
+        _LLAMA_SOURCE_ONLY=1 source '${BATS_TEST_DIRNAME}/../build.sh'
+        _resolve_host_compiler gcc
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "${host_dir}/gcc" ]
+}
+
+@test "_resolve_host_compiler falls back to command -v when host toolchain lacks it" {
+    local host_dir="${TEST_TMPDIR}/empty_host_tc"
+    local path_dir="${TEST_TMPDIR}/fallback_path_tc"
+    mkdir -p "$host_dir" "$path_dir"
+    _make_stub_exec "${path_dir}/g++"
+
+    run bash -c "
+        export LLAMA_HOST_TOOLCHAIN_BIN='${host_dir}'
+        export PATH='${path_dir}':/usr/bin:/bin
+        _LLAMA_SOURCE_ONLY=1 source '${BATS_TEST_DIRNAME}/../build.sh'
+        _resolve_host_compiler g++
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "${path_dir}/g++" ]
+}
+
 # --- UI 资产缓存 ------------------------------------------------
 # 契约：provisioning 成功（.ui-stamp 存在）后把 build/tools/ui 三项产物
 # 快照进 LLAMA_UI_ASSET_CACHE_DIR/<HEAD>/；全量清理后预放置回去，使

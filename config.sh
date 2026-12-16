@@ -55,10 +55,12 @@ readonly REPO_URL
 MIN_FREE_DISK_GB=10
 readonly MIN_FREE_DISK_GB
 
-# host 工具链（gcc 的 ld/as 等子程序）查找目录：conda 激活后 env bin 优先于
-# 系统 PATH，其中的交叉 binutils（sysroot_linux-64 依赖链带入）裸名 ld/as
-# 会劫持系统 gcc 的链接——conda ld 为 glibc 2.28 sysroot 构建，链接系统
-# glibc 报 GLIBC_PRIVATE 符号未定义，CMake try_compile 即失败
+# host 工具链（gcc/g++ 与 gcc 的 ld/as 等子程序）查找目录：conda 激活后
+# env bin 优先于系统 PATH，其中的交叉 binutils（sysroot_linux-64 依赖链带入）
+# 裸名 ld/as 会劫持系统 gcc 的链接——conda ld 为 glibc 2.28 sysroot 构建，
+# 链接系统 glibc 报 GLIBC_PRIVATE 符号未定义，CMake try_compile 即失败；
+# cuda-compiler 依赖链带入的裸名 gcc/g++ 也会劫持编译器选择，导致
+# CMake FindBLAS 架构错位找不到系统 OpenBLAS、nvcc host 编译器不一致
 LLAMA_HOST_TOOLCHAIN_BIN="${LLAMA_HOST_TOOLCHAIN_BIN:-/usr/bin}"
 LOCK_FILE="${LOCK_FILE:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/llama_cpp_helper-${UID}.lock}"
 readonly LOCK_FILE

@@ -335,7 +335,7 @@ CONDA_ENV_NAME=llama-cpp source run_env.sh
 CURL_CONNECT_TIMEOUT=30 CURL_MAX_TIME=60 bash update.sh
 ```
 
-> 另有 host 工具链查找目录 `LLAMA_HOST_TOOLCHAIN_BIN`（默认 `/usr/bin`，见 `config.sh`）：conda 激活后其 env bin 中的交叉 binutils 裸名 `ld`/`as` 会劫持系统 gcc 的链接，`build.sh` 经 `COMPILER_PATH` 把 gcc 子程序查找钉到该目录。
+> 另有 host 工具链查找目录 `LLAMA_HOST_TOOLCHAIN_BIN`（默认 `/usr/bin`，见 `config.sh`）：conda 激活后其 env bin 中的交叉 binutils 裸名 `ld`/`as` 会劫持系统 gcc 的链接，`build.sh` 经 `COMPILER_PATH` 把 gcc 子程序查找钉到该目录；同时优先从该目录解析 `gcc`/`g++` 并传入 `CMAKE_CUDA_HOST_COMPILER`，避免 conda 环境裸名 `gcc`/`g++` 劫持编译器选择导致系统 OpenBLAS 探测失败及 nvcc host 编译器不一致。
 
 ### 运行时环境变量
 

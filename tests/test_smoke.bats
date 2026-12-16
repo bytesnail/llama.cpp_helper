@@ -245,6 +245,13 @@ load test_helper
     [ "$activate_line" -lt "$pin_line" ]
 }
 
+@test "build.sh passes CMAKE_CUDA_HOST_COMPILER matching resolved g++" {
+    # conda cuda-nvcc 激活脚本设置 NVCC_PREPEND_FLAGS=-ccbin=<conda c++>；
+    # nvcc 必须与 C/C++ 使用同一 host g++，避免 host 编译器不一致
+    grep -qF -- '-DCMAKE_CUDA_HOST_COMPILER="$gxx_path"' \
+        "${BATS_TEST_DIRNAME}/../build.sh"
+}
+
 @test "entry scripts tolerate double source without readonly errors" {
     # 回归：build.sh/update.sh 的 readonly SCRIPT_DIR 曾无 _LLAMA_*_SOURCED
     # 守卫——同一 shell 二次 source（如测试进程内重复 _load_build）时报

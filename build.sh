@@ -254,6 +254,22 @@ _verify_build() {
     return "$errors"
 }
 
+# Usage: _resolve_host_compiler <gcc|g++>
+# 优先从 host 工具链目录解析编译器。conda 环境激活后 env bin 可能带入
+# 裸名 gcc/g++（cuda-compiler 依赖链），置于 PATH 前会劫持编译器选择：
+# CMake FindBLAS 会按 conda 交叉编译器的库架构搜索而找不到系统 OpenBLAS，
+# nvcc 的 host 编译器也会与 C/C++ 编译器不一致。host 目录无该工具时回退
+# command -v，保持其他部署环境兼容。
+_resolve_host_compiler() {
+    local tool="$1"
+    local host_path="${LLAMA_HOST_TOOLCHAIN_BIN}/${tool}"
+    if [[ -x "$host_path" ]]; then
+        printf '%s\n' "$host_path"
+    else
+        command -v "$tool"
+    fi
+}
+
 # Usage: _pin_host_toolchain
 # 激活 conda 后调用（调用点紧随 llama_activate_conda）：gcc 从 PATH 查找
 # ld/as 等子程序，conda 环境带入的交叉 binutils 裸名工具位于 env bin 最前，
@@ -427,9 +443,10 @@ incremental=0  # 脚本级变量：trap handler 无法访问 main() 局部变量
     jobs=$(llama_get_cpu_count)
     llama_detail "并行编译任务数: $jobs"
 
-    # 自动检测 GCC/G++ 路径
-    gcc_path=$(command -v gcc)
-    gxx_path=$(command -v g++)
+    # 自动检测 GCC/G++ 路径（优先 host 工具链目录，绕开 conda env bin 裸名
+    # gcc/g++ 劫持）
+    gcc_path=$(_resolve_host_compiler gcc)
+    gxx_path=$(_resolve_host_compiler g++)
     llama_detail "C 编译器: $gcc_path"
     llama_detail "C++ 编译器: $gxx_path"
 
@@ -489,6 +506,7 @@ incremental=0  # 脚本级变量：trap handler 无法访问 main() 局部变量
     llama_run_silent cmake_exit cmake -S "$LLAMA_CPP_SRC" -B "$BUILD_DIR" -G Ninja \
         -DCMAKE_C_COMPILER="$gcc_path" \
         -DCMAKE_CXX_COMPILER="$gxx_path" \
+        -DCMAKE_CUDA_HOST_COMPILER="$gxx_path" \
         ${cmake_knob_args[@]+"${cmake_knob_args[@]}"} \
         ${cmake_extra_args[@]+"${cmake_extra_args[@]}"}
 
