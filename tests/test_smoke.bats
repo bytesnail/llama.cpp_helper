@@ -49,6 +49,22 @@ load test_helper
     [ "$status" -eq 0 ]
 }
 
+@test "config.sh default LLAMA_CPP_SRC resolves to sibling llama.cpp independent of cwd" {
+    # 新默认：项目同级的 llama.cpp，基于 config.sh 自身位置派生并规范化，
+    # 不依赖调用者 cwd，也不写死任何机器绝对路径
+    local helper_root expected
+    helper_root="$(cd "${BATS_TEST_DIRNAME}/.." >/dev/null && pwd)"
+    expected="$(cd "${helper_root}/.." >/dev/null && pwd)/llama.cpp"
+    run bash -c "
+        unset LLAMA_CPP_SRC
+        cd /tmp
+        source '${BATS_TEST_DIRNAME}/../config.sh' 2>/dev/null
+        printf '%s' \"\$LLAMA_CPP_SRC\"
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "$expected" ]
+}
+
 @test "LLAMA_CMAKE_KNOBS contains exactly the expected cmake knobs" {
     # 旋钮表是 cmake -D 透传的单一事实来源；新增/删除旋钮需同步更新此清单
     run bash -c "

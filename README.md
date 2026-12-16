@@ -73,21 +73,21 @@
 git clone https://github.com/YOUR_USERNAME/llama.cpp_helper  # 请替换 YOUR_USERNAME
 cd llama.cpp_helper
 
-# 1. 一键更新——首次使用会自动克隆 llama.cpp 源码（默认到 /mnt/usr/tools/llama.cpp，
-#    可经 LLAMA_CPP_SRC 覆盖）并构建最新 release
+# 1. 一键更新——首次使用会自动克隆 llama.cpp 源码到本项目同级的 llama.cpp
+#    目录（基于脚本位置派生，可经 LLAMA_CPP_SRC 覆盖）并构建最新 release
 bash update.sh
 
 # 2. 加载运行时环境
 source run_env.sh
 
-# 3. 运行模型推理
-/mnt/usr/tools/llama.cpp/build/bin/llama-cli \
+# 3. 运行模型推理（以下相对路径按当前位于项目根目录执行）
+../llama.cpp/build/bin/llama-cli \
     -m /path/to/model.gguf \
     -ngl 99 \
     -p "你好"
 
 # 4. 运行模型服务
-/mnt/usr/tools/llama.cpp/build/bin/llama-server \
+../llama.cpp/build/bin/llama-server \
     -m /path/to/model.gguf \
     -ngl 99 \
     --port 8080
@@ -223,7 +223,7 @@ bash pr_env.sh build 29625 -i   # 仅构建已有环境（-i 增量）
 bash pr_env.sh --help           # 查看帮助
 ```
 
-默认源码目录为与 `LLAMA_CPP_SRC` 同级的 `llama.cpp-pr<PR号>`（本机默认 `/mnt/usr/tools/llama.cpp-pr29625`），可用 `--src DIR` 覆盖。
+默认源码目录为与 `LLAMA_CPP_SRC` 同级的 `llama.cpp-pr<PR号>`（例如默认源码在本项目同级 `../llama.cpp` 时，PR 目录为 `../llama.cpp-pr<PR号>`），可用 `--src DIR` 覆盖。
 
 **隔离机制：** 调用 `build.sh` 时自动注入 `LLAMA_CPP_SRC`、`BUILD_DIR` 和独立的 `LOCK_FILE`（`llama_cpp_helper-pr<PR号>-<UID>.lock`），因此可与主环境并存，互不覆盖源码或构建产物。
 
@@ -262,7 +262,7 @@ source run_env.sh --status  # 查看硬件信息 + 环境变量 + GPU 运行时�
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `LLAMA_CPP_SRC` | `/mnt/usr/tools/llama.cpp` | llama.cpp 源码路径（本机事实标准目录；其他机器使用时经环境变量覆盖） |
+| `LLAMA_CPP_SRC` | 项目同级 `../llama.cpp`（由 `config.sh` 位置派生，与调用者 cwd 无关） | llama.cpp 源码路径，可经环境变量覆盖 |
 | `CMAKE_BUILD_TYPE` | `Release` | 构建类型 |
 | `CMAKE_CUDA_ARCHITECTURES` | `75` | CUDA 目标架构 (sm_75) |
 | `CMAKE_CUDA_FLAGS` | `--threads=0` | CUDA 编译附加参数 |

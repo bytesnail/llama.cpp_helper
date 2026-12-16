@@ -19,11 +19,12 @@ fi
 _LLAMA_CONFIG_SOURCED=1
 
 # --- 路径 ----------------------------------------------------
-# 可通过环境变量覆盖；默认为本机事实标准目录（与 ~/.bashrc 的同名 export
-# 对齐的配置层落地）：非交互上下文（cron/systemd 等）不加载 bashrc，若默认
-# 仍按相邻布局解析为 <本项目>/../llama.cpp，update.sh 的首次自动克隆会在
-# 错误位置静默克隆出第二份源码。其他机器使用本项目时显式设置 LLAMA_CPP_SRC。
-LLAMA_CPP_SRC="${LLAMA_CPP_SRC:-/mnt/usr/tools/llama.cpp}"
+# 默认源码目录为本项目同级的 llama.cpp：从 config.sh 自身位置派生并规范化
+# 为绝对路径（不写死机器绝对路径，也不依赖调用者 cwd）；可经环境变量
+# LLAMA_CPP_SRC 覆盖。
+_llama_config_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+_llama_parent_dir="$(cd "${_llama_config_dir}/.." >/dev/null && pwd)"
+LLAMA_CPP_SRC="${LLAMA_CPP_SRC:-${_llama_parent_dir}/llama.cpp}"
 
 # 构建产物布局（写方 build.sh 与读方 common.sh/update.sh 的共享协议，单一定义）
 BUILD_DIR="${BUILD_DIR:-${LLAMA_CPP_SRC}/build}"
@@ -40,9 +41,8 @@ BUILD_STAMP="${BUILD_STAMP:-${BUILD_DIR}/.build-stamp}"
 # 无关）：生产/PR 环境共用一份（pr_env.sh 注入隔离源码路径也不改变缓存
 # 位置）、按源码 HEAD 天然隔离、不随 update.sh 清理 build 目录而丢失。
 # 项目内未跟踪目录由 .gitignore 屏蔽（注意 git clean -xfd 仍会删，见 README）。
-_llama_config_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 LLAMA_UI_ASSET_CACHE_DIR="${LLAMA_UI_ASSET_CACHE_DIR:-${_llama_config_dir}/.cache/ui-assets}"
-unset _llama_config_dir
+unset _llama_config_dir _llama_parent_dir
 
 # --- 仓库信息 ------------------------------------------------
 REPO="ggml-org/llama.cpp"

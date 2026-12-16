@@ -58,7 +58,7 @@ _pr_branch() {
 }
 
 # Usage: _default_pr_src <PR号>
-# 默认把隔离源码树放在主源码树同级（默认 /mnt/usr/tools/llama.cpp-pr<N>）。
+# 默认把隔离源码树放在主源码树同级（默认 <本项目同级>/llama.cpp-pr<N>）。
 _default_pr_src() {
     local base
     base=$(dirname -- "${LLAMA_CPP_SRC:?LLAMA_CPP_SRC 未设置}")
