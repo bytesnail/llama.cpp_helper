@@ -1,0 +1,7 @@
+name: llama.cpp
+channels:
+  - conda-forge
+dependencies:
+  - python=3.14
+  - cuda=13.2
+  - nccl=2.32
