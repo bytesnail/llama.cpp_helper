@@ -178,6 +178,39 @@ load test_helper
     [ "$output" = "${path_dir}/g++" ]
 }
 
+@test "_normalize_nvcc_prepend_flags rewrites conflicting conda -ccbin to host g++" {
+    # conda 激活脚本注入 NVCC_PREPEND_FLAGS=-ccbin=<conda c++>，再叠加
+    # CMAKE_CUDA_HOST_COMPILER 的 -ccbin 会让 nvcc 对每条 .cu 编译命令重复
+    # 告警 "incompatible redefinition for option 'compiler-bindir'"
+    run env NVCC_PREPEND_FLAGS="-ccbin=x86_64-conda-linux-gnu-c++ -DNDEBUG --threads 0" bash -c "
+        _LLAMA_SOURCE_ONLY=1 source '${BATS_TEST_DIRNAME}/../build.sh'
+        _normalize_nvcc_prepend_flags '/opt/host/g++'
+        printf '%s\n' \"\$NVCC_PREPEND_FLAGS\"
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "-DNDEBUG --threads 0 -ccbin=/opt/host/g++" ]
+}
+
+@test "_normalize_nvcc_prepend_flags drops separated -ccbin and --compiler-bindir forms" {
+    run env NVCC_PREPEND_FLAGS="-ccbin /conda/c++ --compiler-bindir=/conda/g++ --compiler-bindir /conda/g++ -Xptxas=-v" bash -c "
+        _LLAMA_SOURCE_ONLY=1 source '${BATS_TEST_DIRNAME}/../build.sh'
+        _normalize_nvcc_prepend_flags '/opt/host/g++'
+        printf '%s\n' \"\$NVCC_PREPEND_FLAGS\"
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "-Xptxas=-v -ccbin=/opt/host/g++" ]
+}
+
+@test "_normalize_nvcc_prepend_flags leaves unset NVCC_PREPEND_FLAGS unset" {
+    run env -u NVCC_PREPEND_FLAGS bash -c "
+        _LLAMA_SOURCE_ONLY=1 source '${BATS_TEST_DIRNAME}/../build.sh'
+        _normalize_nvcc_prepend_flags '/opt/host/g++'
+        if [[ -n \"\${NVCC_PREPEND_FLAGS+x}\" ]]; then echo SET; else echo UNSET; fi
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "UNSET" ]
+}
+
 # --- UI 资产目录探测 --------------------------------------------
 @test "_ui_asset_rel_dir detects v1.2.0 ui/apps/chat layout" {
     _load_build

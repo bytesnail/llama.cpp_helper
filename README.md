@@ -335,7 +335,7 @@ CONDA_ENV_NAME=llama-cpp source run_env.sh
 CURL_CONNECT_TIMEOUT=30 CURL_MAX_TIME=60 bash update.sh
 ```
 
-> 另有 host 工具链查找目录 `LLAMA_HOST_TOOLCHAIN_BIN`（默认 `/usr/bin`，见 `config.sh`）：conda 激活后其 env bin 中的交叉 binutils 裸名 `ld`/`as` 会劫持系统 gcc 的链接，`build.sh` 经 `COMPILER_PATH` 把 gcc 子程序查找钉到该目录；同时优先从该目录解析 `gcc`/`g++` 并传入 `CMAKE_CUDA_HOST_COMPILER`，避免 conda 环境裸名 `gcc`/`g++` 劫持编译器选择导致系统 OpenBLAS 探测失败及 nvcc host 编译器不一致。
+> 另有 host 工具链查找目录 `LLAMA_HOST_TOOLCHAIN_BIN`（默认 `/usr/bin`，见 `config.sh`）：conda 激活后其 env bin 中的交叉 binutils 裸名 `ld`/`as` 会劫持系统 gcc 的链接，`build.sh` 经 `COMPILER_PATH` 把 gcc 子程序查找钉到该目录；同时优先从该目录解析 `gcc`/`g++` 并传入 `CMAKE_CUDA_HOST_COMPILER`，避免 conda 环境裸名 `gcc`/`g++` 劫持编译器选择导致系统 OpenBLAS 探测失败及 nvcc host 编译器不一致。conda 的 cuda-nvcc 激活脚本会向 `NVCC_PREPEND_FLAGS` 注入 `-ccbin=<conda c++>`，与上述 `CMAKE_CUDA_HOST_COMPILER` 冲突时 nvcc 会逐条打印 `incompatible redefinition for option 'compiler-bindir'` 告警；`build.sh` 把其中的 `-ccbin`/`--compiler-bindir` 统一改写为已解析的 host `g++`，其余 flags 保留。
 
 ### 运行时环境变量
 
@@ -453,6 +453,21 @@ git submodule update --init --recursive
 # 若仍失败，检查 .gitmodules 文件是否存在并正确
 git submodule status
 ```
+
+### 构建仍输出已修复的编译器告警（ccache 缓存重放）
+
+**症状：** 已修正编译器/工具链参数后，构建仍反复输出相同的编译器警告（例如每条 CUDA 编译都出现 `nvcc warning : incompatible redefinition for option 'compiler-bindir', the last value of this option was used`），并且构建步骤完成得异常快（缓存全命中时数十秒乃至数秒）。
+
+**原因：** llama.cpp 的 CMake 默认启用 ccache（`GGML_CCACHE=ON`），ccache 会把编译器 stderr 一并缓存并在命中时原样重放。ccache 的直接模式哈希不包含 `NVCC_PREPEND_FLAGS`；该变量被修正后，旧缓存条目仍可能命中并重放修复前的告警。
+
+**解决：** 清理旧缓存后重新构建一次（这次会真实重新编译并写入干净缓存）：
+
+```bash
+ccache -C
+bash build.sh
+```
+
+若只希望检查缓存内容，可用 `ccache --inspect <缓存条目R文件>` 查看条目创建时间与 `<stderr>` 内容。
 
 ### 缺少 flock 命令
 

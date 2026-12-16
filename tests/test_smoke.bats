@@ -252,6 +252,18 @@ load test_helper
         "${BATS_TEST_DIRNAME}/../build.sh"
 }
 
+@test "build.sh main normalizes NVCC_PREPEND_FLAGS with resolved g++" {
+    # 归一化必须在解析出 host g++ 之后：把 conda 注入的 -ccbin 改写为同一
+    # g++，避免与 CMAKE_CUDA_HOST_COMPILER 的 -ccbin 冲突刷屏告警
+    local body gxx_line normalize_line
+    body=$(sed -n '/^main()/,/^}/p' "${BATS_TEST_DIRNAME}/../build.sh")
+    gxx_line=$(grep -n '^[[:space:]]*gxx_path=\$(_resolve_host_compiler g++)' <<< "$body" | head -1 | cut -d: -f1)
+    normalize_line=$(grep -n '^[[:space:]]*_normalize_nvcc_prepend_flags "\$gxx_path"' <<< "$body" | head -1 | cut -d: -f1)
+    [ -n "$gxx_line" ]
+    [ -n "$normalize_line" ]
+    [ "$gxx_line" -lt "$normalize_line" ]
+}
+
 @test "entry scripts tolerate double source without readonly errors" {
     # 回归：build.sh/update.sh 的 readonly SCRIPT_DIR 曾无 _LLAMA_*_SOURCED
     # 守卫——同一 shell 二次 source（如测试进程内重复 _load_build）时报

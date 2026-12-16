@@ -270,6 +270,46 @@ _resolve_host_compiler() {
     fi
 }
 
+# Usage: _normalize_nvcc_prepend_flags <gxx_path>
+# conda 的 cuda-nvcc 激活脚本把 CXX 写入 NVCC_PREPEND_FLAGS
+# （-ccbin=x86_64-conda-linux-gnu-c++）；build.sh 又通过
+# CMAKE_CUDA_HOST_COMPILER 传入 host g++，两条 -ccbin 值不同时 nvcc 会在
+# 每条编译命令上重复告警 "incompatible redefinition for option
+# 'compiler-bindir'"，淹没真正的编译警告。把既有 -ccbin/--compiler-bindir
+# 统一改写为解析出的 host g++（同值重复不触发告警），其余自定义 flags
+# 保留；变量原本未设置时不做任何操作。
+_normalize_nvcc_prepend_flags() {
+    local gxx_path="$1"
+    local flags="${NVCC_PREPEND_FLAGS:-}"
+    if [[ -z "$flags" ]]; then
+        return 0
+    fi
+
+    local -a tokens=()
+    read -r -a tokens <<< "$flags"
+
+    local normalized=""
+    local skip_next=0 token
+    for token in ${tokens[@]+"${tokens[@]}"}; do
+        if ((skip_next)); then
+            skip_next=0
+            continue
+        fi
+        case "$token" in
+            -ccbin|--compiler-bindir)
+                skip_next=1
+                ;;
+            -ccbin=*|--compiler-bindir=*)
+                ;;
+            *)
+                normalized="${normalized:+${normalized} }${token}"
+                ;;
+        esac
+    done
+    normalized="${normalized:+${normalized} }-ccbin=${gxx_path}"
+    export NVCC_PREPEND_FLAGS="$normalized"
+}
+
 # Usage: _pin_host_toolchain
 # 激活 conda 后调用（调用点紧随 llama_activate_conda）：gcc 从 PATH 查找
 # ld/as 等子程序，conda 环境带入的交叉 binutils 裸名工具位于 env bin 最前，
@@ -469,6 +509,9 @@ incremental=0  # 脚本级变量：trap handler 无法访问 main() 局部变量
     gxx_path=$(_resolve_host_compiler g++)
     llama_detail "C 编译器: $gcc_path"
     llama_detail "C++ 编译器: $gxx_path"
+    # conda 注入的 -ccbin 与下方 CMAKE_CUDA_HOST_COMPILER 值不同会刷屏
+    # nvcc 告警，改写为已解析的 host g++
+    _normalize_nvcc_prepend_flags "$gxx_path"
 
     # CUDA RPATH 临时方案（b8940+）：llama.cpp 将 CUDA 依赖声明为 PRIVATE，
     # 导致非标准安装路径下 libcudart.so 链接失败（如 Anaconda）。
