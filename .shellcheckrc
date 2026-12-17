@@ -1,19 +1,18 @@
-# bash version target (project requires Bash >= 4.2 for declare -A and [[ -v ]])
+# 目标 bash 版本（项目要求 Bash >= 4.2：declare -A / local -A 关联数组等）
 shell=bash
 
-# Allow external source directives
+# 允许外部 source 指令
 external-sources=true
 
-# Source path for shellcheck source resolution
+# shellcheck 解析 source 的查找路径
 source-path=SCRIPTDIR
 
-# Warnings to exclude
-# SC2034 triggers on 0.10.0 as a known false positive;
-# SC2119/SC2312/SC2317 are non-triggering on 0.10.0. All kept for older versions.
-# SC2034: config.sh vars used by sourcing scripts — false positive with external-sources
-# SC2119: functions use default parameter values (e.g. llama_acquire_lock uses $LOCK_FILE) — calls without args are intentional
-# SC2312: command output captured into variable via $() — false positive when
-# the captured output is the intended result, not a discarded exit code check
-# SC2317: return N 2>/dev/null || exit N — unreachable exit is intentional fallback
+# 排除的告警
+# SC2034 在 0.10.0 上触发，属已知误报；
+# SC2119/SC2312/SC2317 在 0.10.0 上不触发，保留以兼容旧版本。
+# SC2034：config.sh 的变量由 source 它的脚本使用——external-sources 下的误报
+# SC2119：函数使用默认参数值（如 llama_acquire_lock 用 $LOCK_FILE）——无参调用是有意的
+# SC2312：命令输出经 $() 捕获进变量——当捕获的输出本身就是所需结果、
+#         而非被丢弃的退出码检查时为误报
+# SC2317：return N 2>/dev/null || exit N——不可达的 exit 是有意的兜底
 disable=SC2034,SC2119,SC2312,SC2317
-

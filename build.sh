@@ -24,7 +24,10 @@ fi
 _LLAMA_BUILD_SOURCED=1
 
 # 注意：此处内联初始化 SCRIPT_DIR，因为 source common.sh 需要它。
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+# readlink -f 先解析符号链接：经符号链接调用（如 ~/.local/bin 里的包装链接、dotfiles
+# 管理器做的链接）时，BASH_SOURCE[0] 是链接所在目录而非本项目目录，会找不到同目录的
+# common.sh/config.sh（已实证）；非 GNU readlink（不支持 -f）时回退原始路径
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" >/dev/null && pwd)"
 readonly SCRIPT_DIR
 source "${SCRIPT_DIR}/common.sh"
 # shellcheck source=/dev/null
@@ -33,18 +36,31 @@ source "${SCRIPT_DIR}/config.sh"
 # --- 退出清理 ------------------------------------------------
 # BUILD_DIR 由 config.sh 统一定义（写方 build.sh 与读方 common.sh/update.sh 的
 # 共享协议）；文件锁在 main() 参数解析之后才获取，--help/--version 不受锁占用影响。
+# 脚本级可变状态（供 trap handler 访问；main() 的局部变量对它不可见）：
+#   incremental        是否增量构建（-i）：增量失败不删除构建目录
+#   _BUILD_TOUCHED     本次运行已进入全量重建流程（旧 build 目录已删除）
+#   _BUILD_COMMITTED   构建已验证通过且 stamp 已写入——事务已提交
 # Usage: _cleanup_on_exit [exit_code]
 _cleanup_on_exit() {
-    # 信号路径由 trap 显式传入退出码（130/143）：信号在 builtin 间隙到达时
+    # 信号路径由 trap 显式传入退出码（129/130/143）：信号在 builtin 间隙到达时
     # $? 可能为 0，会导致不清理并以 0 退出（update.sh 据此误判构建成功）
     local exit_code="${1:-$?}"
     [[ "${_CLEANUP_DONE:-0}" -eq 1 ]] && return 0
     _CLEANUP_DONE=1
+    # 清理期间屏蔽终止信号：trap 保持武装时再次到达的信号会在当前前台命令结束后
+    # 就地重入本函数（bash 5.2 实测），或打断正在进行的 rm -rf——_CLEANUP_DONE 挡住
+    # 重入，屏蔽保证"停止子进程 + 删除未完成构建目录"这条安全路径完整执行
+    # （向子进程转发信号经 _llama_stop_child 显式 kill，不受屏蔽影响）
+    trap '' SIGINT SIGTERM SIGHUP
+    if [[ -n "${_long_child_pid:-}" ]]; then
+        _llama_stop_child "$_long_child_pid" "$exit_code"
+        _long_child_pid=""
+    fi
     # 仅当本次运行确实进入重建流程（_BUILD_TOUCHED）后才清理构建目录；
     # 否则参数错误/前置检查失败等早期退出会误删上一次成功的构建产物。
     # _BUILD_COMMITTED：构建成功后显式置位——即便 EXIT trap 因信号路径上
     # $? 偶非零而被触发，删除条件亦据此短路，保护已提交事务（不依赖 $?==0
-    # 这一非结构保证，见下方 407 处说明）。
+    # 这一非结构保证，见 main() 步骤 4 写入 stamp 处的说明）。
     if [[ "${_BUILD_TOUCHED:-0}" -eq 1 && "${_BUILD_COMMITTED:-0}" -ne 1 && "${incremental:-0}" -eq 0 && "$exit_code" -ne 0 && -d "${BUILD_DIR:-}" ]]; then
         llama_warn "清理未完成的构建目录..."
         rm -rf "$BUILD_DIR"
@@ -54,13 +70,33 @@ _cleanup_on_exit() {
 if [[ "${_LLAMA_SOURCE_ONLY:-}" != "1" ]]; then
     trap '_cleanup_on_exit 130' SIGINT   # 130 = 128 + SIGINT(2)
     trap '_cleanup_on_exit 143' SIGTERM  # 143 = 128 + SIGTERM(15)
+    trap '_cleanup_on_exit 129' SIGHUP   # 129 = 128 + SIGHUP(1)：终端关闭/SSH 断线
     trap '_cleanup_on_exit' EXIT
 fi
 
 # trap 设计说明：
 # - 信号 trap 显式传入退出码 → _cleanup_on_exit（用户中断时强制非零退出 + 清理）
 # - trap EXIT 无参 → _cleanup_on_exit 使用 $?（llama_die→exit 路径也执行清理）
-# _CLEANUP_DONE 守卫防止信号与 EXIT 同时触发时的重复执行。
+# - SIGHUP 与 SIGINT/SIGTERM 同列：关闭终端窗口/SSH 断线时内核向会话投递 SIGHUP，
+#   按默认处置脚本直接死亡，未完成的全量构建目录既不清理、持锁也随进程消失
+# - _CLEANUP_DONE 守卫防止信号与 EXIT 同时触发时的重复执行。
+#
+# build.sh 专用 llama_die 覆盖（须定义在 _cleanup_on_exit 之后）：失败退出必须
+# "先清理、后放锁"。common.sh 的通用实现经 llama_safe_exit 先 llama_release_lock
+# 再 exit，EXIT trap 里的 rm -rf "$BUILD_DIR" 就在无锁状态下删除 GB 级目录——
+# 慢盘上耗时可达数十秒，期间另一 build.sh/update.sh 能取到锁并在同一 BUILD_DIR
+# 开始配置，旧进程仍在进行的 rm 会删掉它新建的文件。此处直接走 _cleanup_on_exit：
+# 持锁删除，其末尾的 llama_safe_exit 再放锁退出；随后的 EXIT trap 被 _CLEANUP_DONE
+# 守卫短路。
+# Usage: llama_die [message] [exit_code]
+llama_die() {
+    local msg="${1:-}"
+    local code="${2:-1}"
+    if [[ -n "$msg" ]]; then
+        llama_err "$msg"
+    fi
+    _cleanup_on_exit "$code"
+}
 # --- 帮助信息 ------------------------------------------------
 # Usage: _show_help
 _show_help() {
@@ -89,7 +125,8 @@ _detect_cuda_lib_dir() {
         local cuda_rt max_search_depth=6
         # || true 保护降级路径：find 遇遍历错误（子目录权限拒绝）会返回非零，
         # set -euo pipefail 下会在此中止整个 build.sh，使函数设计的 return 1
-        # 与调用点 if/else 降级分支（见行 ~314）永远无法到达。参考反模式 8。
+        # 与调用点 if/else 降级分支（见 main() 中 `if cuda_lib_dir=$(_detect_cuda_lib_dir)`
+        # 的 else 分支）永远无法到达。参考反模式 8。
         cuda_rt=$(find "$nvcc_dir" -maxdepth "$max_search_depth" -name libcudart.so -not -path '*/stubs/*' -print -quit 2>/dev/null || true)
         if [[ -n "$cuda_rt" ]]; then
             # 内层 readlink 必须防护：本函数在调用点的 if 条件中执行（set -e
@@ -126,7 +163,7 @@ _verify_binary_exists() {
         if [[ -n "$size_bytes" ]]; then
             bin_size=$(llama_human_size "$size_bytes")
         else
-            bin_size="unknown"
+            bin_size="未知"
         fi
         llama_ok "二进制文件: ${binary} (${bin_size})"
         return 0
@@ -384,6 +421,41 @@ _ui_asset_cache_save() {
         return 0
     fi
     llama_detail "UI 资产已快照到持久缓存 (${key:0:7})"
+    _ui_asset_cache_prune
+}
+
+# Usage: _ui_asset_cache_prune
+# 快照按源码 HEAD 一份一份累积（每份约 12MB），无人清理会随每次 update 无限增长
+# （日均一次更新一年约 4GB）。保留最新的 5 份（当前 HEAD 加若干旧版本，回滚后的
+# 全量重建仍能命中缓存），其余按目录 mtime 由旧到新删除。只处理名字恰为 40 位 hex
+# 的快照目录：正在写入的 *.tmp.* 目录与其他内容一律不动。恒返回 0。
+_ui_asset_cache_prune() {
+    local keep=5
+    local cache_root="${LLAMA_UI_ASSET_CACHE_DIR}"
+    [[ -d "$cache_root" ]] || return 0
+    local -a snaps=()
+    local d
+    for d in "$cache_root"/*/; do
+        [[ -d "$d" ]] || continue
+        local name
+        name="$(basename "$d")"
+        [[ "$name" =~ ^[0-9a-f]{40}$ ]] || continue
+        snaps+=("$(stat -c %Y "$d" 2>/dev/null || echo 0) $d")
+    done
+    ((${#snaps[@]} > keep)) || return 0
+    local -a ordered=()
+    local line
+    while IFS= read -r line; do
+        ordered+=("${line#* }")
+    done < <(printf '%s\n' ${snaps[@]+"${snaps[@]}"} | sort -rn)
+    local idx
+    for idx in "${!ordered[@]}"; do
+        if (( idx >= keep )); then
+            rm -rf -- "${ordered[$idx]}" 2>/dev/null || true
+            llama_detail "清理旧 UI 资产快照: $(basename "${ordered[$idx]}")"
+        fi
+    done
+    return 0
 }
 
 # Usage: _ui_asset_cache_restore
@@ -429,10 +501,12 @@ _warn_ui_not_embedded() {
 
 # --- 主逻辑 --------------------------------------------------
 main() {
-incremental=0  # 脚本级变量：trap handler 无法访问 main() 局部变量
+    # 脚本级变量（trap handler 无法访问 main() 局部变量）
+    incremental=0
     local jobs
-    # cuda_lib_dir 无初始化：313 行的命令替换赋值是唯一写入点且必然执行
-    # （失败时赋空串并进 else），提前 ="" 是掩盖真实数据流的死代码
+    # cuda_lib_dir 无初始化：`if cuda_lib_dir=$(_detect_cuda_lib_dir)` 的命令替换
+    # 赋值是唯一写入点且必然执行（失败时赋空串并进 else），提前 ="" 是掩盖真实
+    # 数据流的死代码
     local gcc_path gxx_path cuda_lib_dir
     local -a cmake_extra_args
     while (($# > 0)); do
@@ -456,7 +530,9 @@ incremental=0  # 脚本级变量：trap handler 无法访问 main() 局部变量
     done
 
     # --- 文件锁（在参数解析之后获取，--help/--version 不受锁占用影响） -------
-    llama_acquire_lock || llama_die "无法获取文件锁"
+    # 锁被占用以专属退出码退出（config.sh 的 LLAMA_EXIT_LOCK_BUSY）：update.sh 据此
+    # 区分"另一进程正在构建"与真实构建失败——后者才回滚源码
+    llama_acquire_lock || llama_die "无法获取文件锁" "$LLAMA_EXIT_LOCK_BUSY"
 
     # --- 前置检查 ------------------------------------------------
     # 激活 conda 环境（如果 CUDA 工具链通过 conda 安装）
@@ -541,6 +617,12 @@ incremental=0  # 脚本级变量：trap handler 无法访问 main() 局部变量
         llama_ok "清理完成"
     else
         llama_step "步骤 1/4：增量构建（跳过清理）"
+        # 立即使旧构建标记失效：增量构建会就地改动 build/（CMake 配置与编译都
+        # 重写其中文件），失败或中断时若旧 .build-stamp 仍在，llama_check_build_health
+        # 会凭"stamp == HEAD 且二进制可执行"把半重建的树判为健康，update.sh 随即
+        # 打印"无需任何操作"并跳过重建（已实证）。标记只在验证通过后重写（步骤 4），
+        # 删除失败按致命处理——否则又会回到"失败构建看起来健康"的状态
+        rm -f -- "$BUILD_STAMP" || llama_die "无法使旧构建标记失效: ${BUILD_STAMP}"
     fi
 
     # --- 步骤 2：CMake 配置 ---------------------------------------
@@ -590,8 +672,17 @@ incremental=0  # 脚本级变量：trap handler 无法访问 main() 局部变量
     # 流式可见——静默包装期间控制台零输出，无法区分卡死与编译中。
     # 步骤 2 的 CMake 配置保留 llama_run_silent：秒级命令，失败时转储完整
     # 输出、成功时保持安静。|| 捕获退出码（set -e 下失败不中止，由下方 die 报告）
-    local build_exit=0
-    cmake --build "$BUILD_DIR" -j "$jobs" || build_exit=$?
+    # 后台启动 + wait（_llama_spawn_long）：前台命令期间到达的 trapped 信号要等该
+    # 命令结束才执行 handler——只发给本进程 PID 的 SIGTERM/SIGINT 会让 30-60 分钟的
+    # 编译照常跑完，再被延迟触发的 _cleanup_on_exit 删掉这份已完成的构建（已实证）。
+    # wait 可被 trapped 信号即时打断，_cleanup_on_exit 经 _long_child_pid 停止整棵
+    # 编译进程树（cmake → ninja → 编译器）。输出仍直连调用者终端，退出码经 wait
+    # 原样返回。_long_child_pid 是 main() 的局部变量：信号只会打断 main 执行期间的
+    # wait，trap handler 经动态作用域读得到
+    local build_exit=0 _long_child_pid=""
+    _llama_spawn_long _long_child_pid cmake --build "$BUILD_DIR" -j "$jobs"
+    wait "$_long_child_pid" || build_exit=$?
+    _long_child_pid=""
 
     if [[ "$build_exit" -ne 0 ]]; then
         llama_die "编译失败 (退出码: $build_exit)"
@@ -616,18 +707,23 @@ incremental=0  # 脚本级变量：trap handler 无法访问 main() 局部变量
     else
         llama_warn "无法读取源码 commit，跳过构建标记"
     fi
+    # 构建已验证通过且 stamp 写入——事务已提交。双保险防止此后（缓存快照、摘要打印
+    # 期间）SIGINT/SIGTERM/SIGHUP 撤销已提交事务（与 update.sh "成功事务不可被信号
+    # 撤销"对齐）：
+    #   - _BUILD_COMMITTED=1：使 _cleanup_on_exit 的删除条件结构性短路，不依赖
+    #     EXIT trap 上 $? 偶为 0 这一非保证（信号路径 $? 因 bash 版本/上下文而异）
+    #   - llama_cleanup_trap：解除信号 trap，阻止 _cleanup_on_exit 被显式传入
+    #     129/130/143（否则即便不删目录也会以非零退出码谎报失败）
+    # 必须紧随 stamp 写入、先于下方的 _ui_asset_cache_save：快照要把约 12MB/300 个
+    # 文件复制进缓存目录，HDD 上耗时以秒计——此前标志在快照之后才置位，该窗口内的
+    # Ctrl-C 会把刚构建完成并已验证的 build 目录整个删掉（已实证）。快照被信号
+    # 打断只影响缓存本身（cp 失败即丢弃本次快照），不再波及已提交的构建
+    _BUILD_COMMITTED=1
+    llama_cleanup_trap
     # UI 嵌入检查（非致命告警）+ 缓存快照：provisioning 成功则留档，
     # 供下次全量清理后离线恢复（两者均恒返回 0，不影响本构建的成败判定）
     _warn_ui_not_embedded
     _ui_asset_cache_save
-    # 构建已验证通过且 stamp 写入——事务已提交。双保险防止摘要打印期间
-    # SIGINT/SIGTERM 撤销已提交事务（与 update.sh "成功事务不可被信号撤销"对齐）：
-    #   - _BUILD_COMMITTED=1：使 _cleanup_on_exit 的删除条件结构性短路，不依赖
-    #     EXIT trap 上 $? 偶为 0 这一非保证（信号路径 $? 因 bash 版本/上下文而异）
-    #   - llama_cleanup_trap：解除 SIGINT/SIGTERM trap，阻止 _cleanup_on_exit 被显式
-    #     传入 130/143（否则即便不删目录也会以非零退出码谎报失败）
-    _BUILD_COMMITTED=1
-    llama_cleanup_trap
     echo
     llama_ok "构建完成！"
     echo

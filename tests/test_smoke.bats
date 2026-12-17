@@ -22,7 +22,7 @@ load test_helper
 }
 
 @test "config.sh exports all expected variables" {
-    # Source config.sh in a subshell
+    # 在子 shell 中 source config.sh
     run bash -c "
         source '${BATS_TEST_DIRNAME}/../config.sh' 2>/dev/null
         [[ -n \"\${LLAMA_CPP_SRC}\" ]]
@@ -34,7 +34,7 @@ load test_helper
 }
 
 @test "config.sh honors environment variable overrides" {
-    # config.sh uses \${VAR:-default} pattern — env vars should take precedence
+    # config.sh 用 \${VAR:-default} 模式——环境变量应优先
     run bash -c "
         LLAMA_CPP_SRC='/custom/src/path'
         CMAKE_BUILD_TYPE='Debug'
@@ -103,7 +103,7 @@ load test_helper
 }
 
 @test "no script mixes tabs and spaces for indentation" {
-    # All .sh scripts use space indentation per .editorconfig
+    # 所有 .sh 脚本按 .editorconfig 使用空格缩进
     # grep 退出码三态须区分：0=命中 tab（违规）、1=无匹配（通过）、
     # ≥2=grep 自身错误（文件缺失/无 PCRE）——此前 `&& exit 1 || true`
     # 把 rc≥2 吞掉，测试在什么都没检查的情况下空转常绿（已实证风险）
@@ -141,7 +141,7 @@ load test_helper
         | grep -nE 'git[[:space:]]' \
         | grep -vE 'git[[:space:]]+-C[[:space:]]+\\?"?\$\{?LLAMA_CPP_SRC\}?\\?"?|git[[:space:]]+clone' || true)
     if [ -n "$violations" ]; then
-        printf 'bare git invocation(s):\n%s\n' "$violations"
+        printf '未显式携带 -C 的 git 调用:\n%s\n' "$violations"
     fi
     [ -z "$violations" ]
 }
@@ -196,9 +196,66 @@ load test_helper
     # C4 契约：current_short/release_short 已由 _short_sha 派生——全文件不得
     # 再出现（连局部变量也不应绕过派生机制）；actual_*/target_version/
     # release_commit/release_url 已局部化或参数化——不得再有脚本级顶格赋值
-    ! grep -nE '\bcurrent_short\b|\brelease_short\b' "${BATS_TEST_DIRNAME}/../update.sh"
-    ! grep -nE '^(actual_commit|actual_tag|target_version|release_commit|release_url)=' \
-        "${BATS_TEST_DIRNAME}/../update.sh"
+    # 断言须逐条显式判定：bats 的 errexit 不作用于 `!` 取反的命令，此前第一条
+    # `! grep` 失败后直接被下一行覆盖，用例结果只取决于最后一条命令（假绿）。
+    # 只检查非注释行：注释里提到旧名字（说明其已被替代）不构成引用
+    local body
+    body=$(grep -vE '^[[:space:]]*#' "${BATS_TEST_DIRNAME}/../update.sh")
+    if grep -nE '\bcurrent_short\b|\brelease_short\b' <<< "$body"; then
+        echo "已消除的名字仍被引用（见上方行号）"
+        return 1
+    fi
+    if grep -nE '^(actual_commit|actual_tag|target_version|release_commit|release_url)=' <<< "$body"; then
+        echo "已局部化/参数化的状态出现脚本级顶格赋值（见上方行号）"
+        return 1
+    fi
+}
+
+@test "scripts locate their siblings when invoked through a symlink" {
+    # 回归：SCRIPT_DIR/引导目录曾直接取 BASH_SOURCE[0] 的 dirname——经符号链接调用
+    # （如 ~/.local/bin 里的包装链接）时那是链接所在目录，找不到同目录的
+    # common.sh/config.sh，连 --help/--version 都失败（已实证）
+    local bin_dir="${TEST_TMPDIR}/bin"
+    mkdir -p "$bin_dir"
+    ln -s "${BATS_TEST_DIRNAME}/../run_env.sh" "${bin_dir}/llama-env"
+    ln -s "${BATS_TEST_DIRNAME}/../build.sh" "${bin_dir}/llama-build"
+    run env CONDA_AUTO_ACTIVATE=0 bash -c "source '${bin_dir}/llama-env' --version"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"llama.cpp_helper"* ]]
+    run bash "${bin_dir}/llama-build" --version
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"llama.cpp_helper"* ]]
+}
+
+@test "config.sh lets an empty CMAKE_CUDA_FLAGS override clear the default" {
+    # 回归：该旋钮曾用 ${VAR:-default}，显式置空会被静默换回 --threads=0——
+    # 空值是有意义的覆盖（不附加任何 nvcc 标志）
+    run bash -c "
+        CMAKE_CUDA_FLAGS=''
+        source '${BATS_TEST_DIRNAME}/../config.sh' 2>/dev/null
+        printf '[%s]' \"\$CMAKE_CUDA_FLAGS\"
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "[]" ]
+    # 未设置时仍是默认值
+    run bash -c "
+        unset CMAKE_CUDA_FLAGS
+        source '${BATS_TEST_DIRNAME}/../config.sh' 2>/dev/null
+        printf '[%s]' \"\$CMAKE_CUDA_FLAGS\"
+    "
+    [ "$output" = "[--threads=0]" ]
+}
+
+@test "_mock_curl_response writes the body verbatim" {
+    # 回归：曾对 \ $ ` 做多层"预转义"，而变量展开结果不会再被这些字符处理——
+    # 含它们的 body 落到 stub 文件里时被改写（反斜杠翻倍、$ 前多出反斜杠）
+    local stub="${TEST_TMPDIR}/curl"
+    local body='{"tag_name":"b1$HOME","target_commitish":"a\nb\"c","html_url":"https://x/y?a=1&b=A"}'
+    _make_stub_exec "$stub" "$(_mock_curl_response 200 "$body")"
+    local out="${TEST_TMPDIR}/out.json"
+    "$stub" -sL -o "$out" -w '%{http_code}' https://example.invalid > "${TEST_TMPDIR}/code.txt"
+    [ "$(cat "${TEST_TMPDIR}/code.txt")" = "200" ]
+    [ "$(cat "$out")" = "$body" ]
 }
 
 @test "update.sh session globals are written only inside their named entry points" {

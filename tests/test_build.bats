@@ -36,7 +36,7 @@ load test_helper
 }
 
 @test "_verify_linking returns 0 and warns when bin_dir is empty" {
-    # Source build.sh in test-only mode to load all functions without executing top-level code
+    # 以测试提取模式 source build.sh：只加载函数定义，不执行顶层代码
     _load_build
 
     run _verify_linking "" "llama-cli" "libcudart" "CUDA" "not found"
@@ -59,7 +59,7 @@ load test_helper
 @test "_detect_cuda_lib_dir returns correct path when nvcc is in standard CUDA layout" {
     _load_build
 
-    # Create fake CUDA layout
+    # 构造假的 CUDA 目录布局
     local fake_cuda="${TEST_TMPDIR}/fake_cuda"
     local nvcc_bin="${fake_cuda}/bin"
     mkdir -p "$nvcc_bin/../lib64"
@@ -94,7 +94,7 @@ load test_helper
     [[ "$output" =~ "不存在" || "$output" =~ "跳过" ]]
 }
 
-# --- OpenBLAS linking: ensure pattern does not match cublas ---
+# --- OpenBLAS 链接检查：确保匹配模式不命中 cublas ---
 @test "_verify_openblas_linking does not match cublas (no false positive)" {
 
     local fake_bin="${TEST_TMPDIR}/fake_bin_cublas"
@@ -102,7 +102,7 @@ load test_helper
     local fake_binary="${fake_bin}/llama-cli"
     _make_stub_exec "$fake_binary"
 
-    # Stub ldd inside the run subshell so the function dies with it
+    # 在 run 的子 shell 内打 ldd 桩，桩随子 shell 一起消失
     run bash -c "_LLAMA_SOURCE_ONLY=1 source \"${BATS_TEST_DIRNAME}/../build.sh\"; ldd() { echo 'libcublas.so.12 => /usr/lib/x86_64-linux-gnu/libcublas.so.12'; }; _verify_openblas_linking \"${fake_bin}\""
     [ "$status" -eq 0 ]
     [[ "$output" =~ "未找到 OpenBLAS" ]]
@@ -114,7 +114,7 @@ load test_helper
     local fake_binary="${fake_bin}/llama-cli"
     _make_stub_exec "$fake_binary"
 
-    # Stub ldd inside the run subshell so the function dies with it
+    # 在 run 的子 shell 内打 ldd 桩，桩随子 shell 一起消失
     run bash -c "_LLAMA_SOURCE_ONLY=1 source \"${BATS_TEST_DIRNAME}/../build.sh\"; ldd() { echo 'libopenblas.so.0 => /usr/lib/x86_64-linux-gnu/libopenblas.so.0'; }; _verify_openblas_linking \"${fake_bin}\""
     [ "$status" -eq 0 ]
     [[ "$output" =~ "OpenBLAS 链接正常" ]]
@@ -297,9 +297,10 @@ load test_helper
     [[ ! -e "${LLAMA_UI_ASSET_CACHE_DIR}/${head}" ]]
 }
 
-@test "_ui_asset_cache_save leaves no temp dir behind on failure (atomic replace)" {
+@test "_ui_asset_cache_save leaves no temp dir behind when cp fails (atomic replace)" {
     # 契约：快照先写 <cache>.tmp.$$，成功后整目录换名——不存在"半份快照"
-    # 直接落进正式缓存目录的窗口；cp 失败时临时目录必须被清理
+    # 直接落进正式缓存目录的窗口；cp 失败时临时目录必须被清理。
+    # 回归：本用例此前从未制造 cp 失败（走的是成功路径），copy_failed 分支无任何用例触达
     _load_build
     mkdir -p "${LLAMA_CPP_SRC}/ui/apps/chat"
     touch "${LLAMA_CPP_SRC}/ui/apps/chat/CMakeLists.txt"
@@ -311,12 +312,41 @@ load test_helper
     printf 'ggml-org/llama-ui|b0000' > "${BUILD_DIR}/ui/apps/chat/.ui-stamp"
     echo '<html>' > "${BUILD_DIR}/ui/apps/chat/dist/index.html"
 
-    _ui_asset_cache_save
-    local leftovers=0
-    set +e
+    # PATH 前置必然失败的 cp 桩（函数内的 cp 经 PATH 解析）
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    mkdir -p "$mock_dir"
+    _make_stub_exec "${mock_dir}/cp" "exit 1"
+    PATH="${mock_dir}:$PATH" run _ui_asset_cache_save
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "UI 资产快照复制失败" ]]
+    [[ ! -e "${LLAMA_UI_ASSET_CACHE_DIR}/${head}" ]]
+    local leftovers
     leftovers=$(find "${LLAMA_UI_ASSET_CACHE_DIR}" -maxdepth 1 -name '*.tmp.*' | wc -l)
-    set -e
     [ "$leftovers" -eq 0 ]
+}
+
+@test "_ui_asset_cache_prune keeps only the newest snapshots and ignores non-snapshots" {
+    # 回归：快照按源码 HEAD 一份一份累积（每份约 12MB）且从无人清理
+    _load_build
+    export LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache"
+    mkdir -p "${LLAMA_UI_ASSET_CACHE_DIR}"
+    local i d
+    for i in 1 2 3 4 5 6 7; do
+        d="${LLAMA_UI_ASSET_CACHE_DIR}/$(printf '%040d' "$i")"
+        mkdir -p "$d"
+        touch -d "2026-01-0${i} 00:00:00" "$d"
+    done
+    mkdir -p "${LLAMA_UI_ASSET_CACHE_DIR}/deadbeef.tmp.123" "${LLAMA_UI_ASSET_CACHE_DIR}/not-a-snapshot"
+    run _ui_asset_cache_prune
+    [ "$status" -eq 0 ]
+    for i in 1 2; do
+        [[ ! -e "${LLAMA_UI_ASSET_CACHE_DIR}/$(printf '%040d' "$i")" ]]
+    done
+    for i in 3 4 5 6 7; do
+        [[ -d "${LLAMA_UI_ASSET_CACHE_DIR}/$(printf '%040d' "$i")" ]]
+    done
+    [[ -d "${LLAMA_UI_ASSET_CACHE_DIR}/deadbeef.tmp.123" ]]
+    [[ -d "${LLAMA_UI_ASSET_CACHE_DIR}/not-a-snapshot" ]]
 }
 
 @test "_ui_asset_cache_restore pre-places cached snapshot into build tree" {
@@ -457,4 +487,197 @@ load test_helper
     local expected
     expected="$(cd "${BATS_TEST_DIRNAME}/.." >/dev/null && pwd)/.cache/ui-assets"
     [ "$output" = "$expected" ]
+}
+
+# --- 退出清理：锁与清理顺序 ---
+@test "build.sh exits with LLAMA_EXIT_LOCK_BUSY when the lock is held" {
+    # 回归：取锁失败曾与真实构建失败同用退出码 1，update.sh 无法区分而误回滚
+    _load_build
+    llama_acquire_lock   # 测试 shell 持有夹具 export 的 LOCK_FILE（teardown 关闭 LOCK_FD）
+    run bash "${BATS_TEST_DIRNAME}/../build.sh"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"无法获取文件锁"* ]]
+}
+
+@test "llama_die keeps the lock while the unfinished build dir is removed" {
+    # 回归：通用 llama_die → llama_safe_exit 先放锁再 exit，EXIT trap 的 rm -rf 在
+    # 无锁状态下删除构建目录——另一 build.sh/update.sh 此时能在同一 BUILD_DIR 里开工
+    local build_dir="${TEST_TMPDIR}/build"
+    mkdir -p "$build_dir"
+    run env LLAMA_CPP_SRC="${TEST_TMPDIR}/llama.cpp" BUILD_DIR="$build_dir" \
+        BUILD_BIN_DIR="$build_dir/bin" BUILD_STAMP="$build_dir/.build-stamp" \
+        LOCK_FILE="${TEST_TMPDIR}/probe.lock" bash -c '
+            _LLAMA_SOURCE_ONLY=1 source "$1"
+            llama_acquire_lock || exit 9
+            incremental=0; _BUILD_TOUCHED=1
+            rm() { echo "RM-CALLED lock-held=$(flock -n "$LOCK_FILE" true 2>/dev/null && echo no || echo yes)"; }
+            llama_die "simulated failure" 1
+        ' _ "${BATS_TEST_DIRNAME}/../build.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"simulated failure"* ]]
+    [[ "$output" == *"RM-CALLED lock-held=yes"* ]]
+}
+
+@test "build.sh main invalidates the old stamp before an incremental build mutates build/" {
+    # 回归：增量构建失败后旧 .build-stamp 仍在，llama_check_build_health 把半重建的
+    # 树判为健康，update.sh 据此打印"无需任何操作"并跳过重建
+    local body
+    body=$(sed -n '/^main()/,/^}/p' "${BATS_TEST_DIRNAME}/../build.sh")
+    local inc_line stamp_line cfg_line
+    inc_line=$(grep -n '步骤 1/4：增量构建' <<< "$body" | head -n 1 | cut -d: -f1)
+    stamp_line=$(grep -n 'rm -f -- "\$BUILD_STAMP"' <<< "$body" | head -n 1 | cut -d: -f1)
+    cfg_line=$(grep -n '步骤 2/4：CMake 配置' <<< "$body" | head -n 1 | cut -d: -f1)
+    [ -n "$inc_line" ] && [ -n "$stamp_line" ] && [ -n "$cfg_line" ]
+    [ "$inc_line" -lt "$stamp_line" ]
+    [ "$stamp_line" -lt "$cfg_line" ]
+}
+
+@test "build.sh main commits the build before the UI cache snapshot" {
+    # 回归：_BUILD_COMMITTED=1 曾在 _ui_asset_cache_save 之后才置位——快照复制期间
+    # （HDD 上以秒计）的 Ctrl-C 会把刚构建完成并已验证的 build 目录整个删掉
+    local body
+    body=$(sed -n '/^main()/,/^}/p' "${BATS_TEST_DIRNAME}/../build.sh")
+    local stamp_line commit_line save_line
+    stamp_line=$(grep -n 'head_sha=\$(git -C "\$LLAMA_CPP_SRC" rev-parse HEAD' <<< "$body" | head -n 1 | cut -d: -f1)
+    commit_line=$(grep -n '^[[:space:]]*_BUILD_COMMITTED=1$' <<< "$body" | head -n 1 | cut -d: -f1)
+    save_line=$(grep -n '^[[:space:]]*_ui_asset_cache_save$' <<< "$body" | head -n 1 | cut -d: -f1)
+    [ -n "$stamp_line" ] && [ -n "$commit_line" ] && [ -n "$save_line" ]
+    [ "$stamp_line" -lt "$commit_line" ]
+    [ "$commit_line" -lt "$save_line" ]
+}
+
+# --- 端到端（桩工具链）：正常路径与"仅发给脚本 PID 的信号" ---
+# Usage: _make_stub_toolchain <dir>
+# 桩 cmake：配置阶段直接成功；--build 按 CMAKE_STUB_MODE 行为——ok=生成假二进制；
+# hang=派生长驻子进程并等待（模拟 ninja 编译）；fail=失败
+_make_stub_toolchain() {
+    local dir="$1"
+    mkdir -p "$dir"
+    cat > "${dir}/cmake" <<'STUB'
+#!/bin/bash
+echo "STUB-CMAKE $1" >> "${CMAKE_STUB_LOG:?}"
+if [[ "$1" == "--build" ]]; then
+    case "${CMAKE_STUB_MODE:-ok}" in
+        ok)
+            mkdir -p "$2/bin"
+            printf '#!/bin/bash\necho "stub binary ok"\n' > "$2/bin/llama-cli"
+            cp "$2/bin/llama-cli" "$2/bin/llama-server"
+            chmod +x "$2/bin/llama-cli" "$2/bin/llama-server"
+            ;;
+        hang)
+            # 先造出"未完成的构建目录"内容：清理路径有东西可删，断言才有意义
+            mkdir -p "$2/bin"
+            touch "$2/bin/partial.o"
+            sleep 600 &
+            worker=$!
+            echo "STUB-WORKER ${worker}" >> "$CMAKE_STUB_LOG"
+            wait "$worker"
+            ;;
+        fail)
+            exit 1
+            ;;
+    esac
+fi
+exit 0
+STUB
+    chmod +x "${dir}/cmake"
+}
+
+# Usage: _launch_stubbed_build <stub_bin> <mode>
+# 以桩工具链后台启动真实 build.sh，全部路径指向夹具临时目录；pid 存入 _stub_pid
+_launch_stubbed_build() {
+    local stub_bin="$1"
+    local mode="$2"
+    touch "${LLAMA_CPP_SRC}/CMakeLists.txt"
+    env PATH="${stub_bin}:/usr/bin:/bin" HOME="${TEST_TMPDIR}" TMPDIR="${TEST_TMPDIR}" \
+        LANG=C.UTF-8 CONDA_AUTO_ACTIVATE=0 \
+        CMAKE_STUB_LOG="${TEST_TMPDIR}/cmake.log" CMAKE_STUB_MODE="$mode" \
+        LLAMA_CPP_SRC="${LLAMA_CPP_SRC}" BUILD_DIR="${TEST_TMPDIR}/build" \
+        BUILD_BIN_DIR="${TEST_TMPDIR}/build/bin" BUILD_STAMP="${TEST_TMPDIR}/build/.build-stamp" \
+        LOCK_FILE="${TEST_TMPDIR}/stub.lock" LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache" \
+        bash "${BATS_TEST_DIRNAME}/../build.sh" > "${TEST_TMPDIR}/build.out" 2>&1 &
+    _stub_pid=$!
+}
+
+@test "build.sh (stub toolchain) completes and stamps the build on the normal path" {
+    local stub_dir="${TEST_TMPDIR}/stubbin"
+    _make_stub_toolchain "$stub_dir"
+    _launch_stubbed_build "$stub_dir" ok
+    local rc=0
+    wait "$_stub_pid" || rc=$?
+    [ "$rc" -eq 0 ]
+    grep -q "构建完成" "${TEST_TMPDIR}/build.out"
+    [ "$(cat "${TEST_TMPDIR}/build/.build-stamp")" = "$(git -C "$LLAMA_CPP_SRC" rev-parse HEAD)" ]
+    [ -x "${TEST_TMPDIR}/build/bin/llama-cli" ]
+}
+
+# Usage: _assert_signal_cleanup <signal> <expected_rc>
+_assert_signal_cleanup() {
+    local sig="$1"
+    local want_rc="$2"
+    local stub_dir="${TEST_TMPDIR}/stubbin"
+    _make_stub_toolchain "$stub_dir"
+    _launch_stubbed_build "$stub_dir" hang
+    local worker="" i
+    for i in $(seq 1 100); do
+        worker=$(sed -n 's/^STUB-WORKER //p' "${TEST_TMPDIR}/cmake.log" 2>/dev/null | head -n 1)
+        [[ -n "$worker" ]] && break
+        sleep 0.1
+    done
+    if [[ -z "$worker" ]]; then
+        kill -KILL "$_stub_pid" 2>/dev/null
+        cat "${TEST_TMPDIR}/build.out"
+        false
+    fi
+    kill -s "$sig" "$_stub_pid"    # 仅发给 build.sh 的 bash 进程（子进程树收不到终端信号）
+    local rc=0
+    wait "$_stub_pid" || rc=$?
+    if kill -0 "$worker" 2>/dev/null; then
+        kill -KILL "$worker" 2>/dev/null
+        false
+    fi
+    if [ "$rc" -ne "$want_rc" ] || [[ -d "${TEST_TMPDIR}/build" ]] \
+        || ! grep -q "清理未完成的构建目录" "${TEST_TMPDIR}/build.out"; then
+        echo "rc=$rc (want $want_rc); build dir exists: $([[ -d "${TEST_TMPDIR}/build" ]] && echo yes || echo no)"
+        cat "${TEST_TMPDIR}/build.out"
+        return 1
+    fi
+}
+
+@test "build.sh (stub toolchain): SIGTERM sent only to the script stops the build tree and cleans up" {
+    # 回归：编译曾是前台子命令——只发给本进程 PID 的 SIGTERM 要等 30-60 分钟的编译
+    # 自然结束才触发 trap，且清理的是已完成的构建
+    _assert_signal_cleanup TERM 143
+}
+
+@test "build.sh (stub toolchain): SIGHUP from a closing terminal stops the build tree and cleans up" {
+    # 回归：SIGHUP 此前不在 trap 列表里，终端关闭/SSH 断线时脚本直接死亡，
+    # 未完成的全量构建目录既不清理也不释放
+    _assert_signal_cleanup HUP 129
+}
+
+@test "build.sh (stub toolchain): failed incremental build no longer looks healthy" {
+    # 回归：增量构建失败后旧 .build-stamp 仍在，llama_check_build_health 判为健康
+    local stub_dir="${TEST_TMPDIR}/stubbin"
+    _make_stub_toolchain "$stub_dir"
+    local build_dir="${TEST_TMPDIR}/build"
+    local head
+    head=$(git -C "$LLAMA_CPP_SRC" rev-parse HEAD)
+    mkdir -p "${build_dir}/bin"
+    _make_stub_exec "${build_dir}/bin/llama-cli" 'echo old'
+    cp "${build_dir}/bin/llama-cli" "${build_dir}/bin/llama-server"
+    printf '%s\n' "$head" > "${build_dir}/.build-stamp"
+    touch "${LLAMA_CPP_SRC}/CMakeLists.txt"
+    local rc=0
+
+    env PATH="${stub_dir}:/usr/bin:/bin" HOME="${TEST_TMPDIR}" TMPDIR="${TEST_TMPDIR}" \
+        LANG=C.UTF-8 CONDA_AUTO_ACTIVATE=0 \
+        CMAKE_STUB_LOG="${TEST_TMPDIR}/cmake.log" CMAKE_STUB_MODE=fail \
+        LLAMA_CPP_SRC="${LLAMA_CPP_SRC}" BUILD_DIR="$build_dir" \
+        BUILD_BIN_DIR="${build_dir}/bin" BUILD_STAMP="${build_dir}/.build-stamp" \
+        LOCK_FILE="${TEST_TMPDIR}/stub.lock" LLAMA_UI_ASSET_CACHE_DIR="${TEST_TMPDIR}/ui-cache" \
+        bash "${BATS_TEST_DIRNAME}/../build.sh" -i > "${TEST_TMPDIR}/build.out" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ]
+    [ ! -e "${build_dir}/.build-stamp" ]
+    [[ -d "$build_dir" ]]    # 增量失败不删除构建目录
 }

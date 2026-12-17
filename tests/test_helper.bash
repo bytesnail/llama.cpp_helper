@@ -129,16 +129,14 @@ _make_mock_conda() {
 # Usage: _mock_curl_response <http_code> <body>
 # 生成 mock curl 脚本体（供 _make_stub_exec 使用）：解析 -o 参数写入
 # <body>，输出 <http_code> 作为 %{http_code} 结果。
-# body 双层转义：先转 heredoc 展开层（\ $ `），再转生成脚本的单引号层
-#（' → '\''）——否则 body 含单引号会破坏 stub 语法、含 $/反引号会在
-# 生成期被当前 shell 意外展开（已实证脆性）。
+# ${esc} 是 unquoted heredoc 里的变量展开，展开结果不会再被反斜杠、$ 或反引号
+# 处理——body 只需转义单引号（' → '\''），因为它落在生成脚本的单引号字符串里。
+# 此前对 \ $ ` 的三层"预转义"只是改写载荷：含这些字符的 body 写进 stub 时反斜杠
+# 翻倍、$ 前多出反斜杠，被测代码解析到的是另一份数据（已实证）。
 _mock_curl_response() {
     local http_code="$1"
     local body="$2"
-    local esc="${body//\\/\\\\}"
-    esc="${esc//\$/\\$}"
-    esc="${esc//\`\\/\\\`}"
-    esc="${esc//\'/\'\\\'\'}"
+    local esc="${body//\'/\'\\\'\'}"
     cat <<MOCK_EOF
 tmp_file=""
 while [[ \$# -gt 0 ]]; do

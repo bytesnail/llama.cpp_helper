@@ -19,7 +19,10 @@ if [[ "$_LLAMA_UPDATE_SOURCED" -eq 1 ]]; then
 fi
 _LLAMA_UPDATE_SOURCED=1
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+# readlink -f 先解析符号链接：经符号链接调用（如 ~/.local/bin 里的包装链接、dotfiles
+# 管理器做的链接）时，BASH_SOURCE[0] 是链接所在目录而非本项目目录，会找不到同目录的
+# common.sh/config.sh（已实证）；非 GNU readlink（不支持 -f）时回退原始路径
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" >/dev/null && pwd)"
 readonly SCRIPT_DIR
 # 注意：此处内联初始化 SCRIPT_DIR，因为 source common.sh 需要它。
 source "${SCRIPT_DIR}/common.sh"
@@ -37,6 +40,8 @@ readonly BUILD_SCRIPT
 # release_commit/release_url/actual_commit/actual_tag 改函数局部，
 # target_version 改 main 局部经参数传递；fetcher 经 seam 返回 TAB 行（C5）。
 # 上述不变量由 tests/test_smoke.bats 三个契约测试钉住。
+# 另有 _interrupt_handling（中断处理函数的重入守卫，见 _cleanup_on_interrupt）：
+# 供 trap handler 访问的脚本级状态，不属于更新会话状态。
 current_commit=""
 current_tag=""
 current_branch=""
@@ -44,6 +49,7 @@ release_tag=""
 release_date=""
 need_source_update=1
 skip_update=0
+_interrupt_handling=0
 
 # --- 帮助信息 ------------------------------------------------
 # Usage: _show_help
@@ -79,8 +85,19 @@ _short_sha() {
 # （每次更新都警告，稀释真正 fork 告警的信号价值）。保留 host 段：
 # 不同托管站（gitlab 等）的同名 owner/repo 仍须判为不一致。
 # 解析不出 host 的本地路径原样返回（与预期 URL 不等 → 照常警告）。
+# 带 userinfo 的形态（https://user:token@host/owner/repo，或经 url.<u>.insteadOf
+# 配置注入）先剥掉 user:password@：否则首个冒号被当成 scp 分隔符改写，同一仓库的
+# 带凭据形态永远不相等，每次更新都误报 fork。
 _remote_repo_slug() {
     local url="${1%.git}"
+    if [[ "$url" == *://* ]]; then
+        local scheme="${url%%://*}" rest="${url#*://}"
+        # @ 位于首个 / 之前才算 userinfo（路径里的 @ 不动）
+        if [[ "${rest%%/*}" == *@* ]]; then
+            rest="${rest#*@}"
+        fi
+        url="${scheme}://${rest}"
+    fi
     url="${url#https://}"
     url="${url#http://}"
     url="${url#ssh://}"
@@ -88,6 +105,15 @@ _remote_repo_slug() {
     url="${url/:/\/}"  # scp 形态 host:owner/repo → host/owner/repo（首个冒号）
     url="${url#git@}"
     printf '%s\n' "${url,,}"
+}
+
+# Usage: _redact_url <url>
+# 抹去 URL 中的 userinfo（scheme://user:password@host/... → scheme://host/...），
+# 供打印给用户/写入日志前使用：`git remote get-url origin` 原样返回内嵌凭据，并会
+# 展开 url.<带凭据的 URL>.insteadOf 重写——.git/config 看着干净，输出里也可能带
+# token（已实证）。无 scheme:// 前缀的形态（scp 风格 git@host:path）原样返回。
+_redact_url() {
+    sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)([^/]*)@#\1#' <<< "$1"
 }
 
 # Usage: _git_net <git-args...>
@@ -210,15 +236,30 @@ _rollback() {
     return "$failed"
 }
 
-# 中断恢复 trap — 在 SIGINT/SIGTERM 时恢复更新前状态
-# 退出码由注册点按信号显式传入（130=128+2 SIGINT，143=128+15 SIGTERM），
-# 与 build.sh 的分信号 trap 形态一致——监管方（systemd/timeout/CI）据
-# 143 vs 130 区分超时终止与用户中断
+# 中断恢复 trap — 在 SIGINT/SIGTERM/SIGHUP 时恢复更新前状态
+# 退出码由注册点按信号显式传入（130=128+2 SIGINT，143=128+15 SIGTERM，
+# 129=128+1 SIGHUP），与 build.sh 的分信号 trap 形态一致——监管方（systemd/timeout/CI）
+# 据 143 vs 130 区分超时终止与用户中断
 # Usage: _cleanup_on_interrupt [exit_code]
 _cleanup_on_interrupt() {
     local exit_code="${1:-130}"
+    # 重入守卫：trap 保持武装期间再次到达的信号，会在当前前台命令结束时就地重入
+    # 本函数（bash 5.2 实测）——嵌套调用直接返回，由首次调用继续完成回滚
+    if [[ "${_interrupt_handling:-0}" -eq 1 ]]; then
+        return 0
+    fi
+    _interrupt_handling=1
     llama_warn "更新被中断，正在恢复..."
-    llama_cleanup_trap
+    # 此处不能先 llama_cleanup_trap 解除 trap：回滚要执行 git checkout / submodule
+    # update / 等锁，期间再按一次 Ctrl-C，解除后的信号按默认处置直接杀死脚本，
+    # 回滚停在中途且没有任何提示（已实证）。改为屏蔽终止信号直至退出，让回滚这条
+    # 安全路径完整执行（llama_safe_exit 末尾仍会重置 trap）；构建子进程的停止经
+    # _llama_stop_child 显式转发信号，不受屏蔽影响
+    trap '' SIGINT SIGTERM SIGHUP
+    if [[ -n "${_long_child_pid:-}" ]]; then
+        _llama_stop_child "$_long_child_pid" "$exit_code"
+        _long_child_pid=""
+    fi
     # 复用 _rollback 完整逻辑（含子模块残留清理与分支恢复）——原内联子集
     # 缺少 _cleanup_stale_submodules，与显式回滚的行为已发生漂移
     if [[ -n "${current_commit:-}" ]]; then
@@ -234,20 +275,48 @@ _cleanup_on_interrupt() {
 
 # Usage: _cleanup_on_clone_interrupt [exit_code]
 # clone 期间专用的中断清理（注册/解除均在 _ensure_source_repo 内）：
-# 清理半成品目录后按信号语义退出（130/143，与 _cleanup_on_interrupt 同形态）。
+# 清理半成品目录后按信号语义退出（129/130/143，与 _cleanup_on_interrupt 同形态）。
 _cleanup_on_clone_interrupt() {
     local exit_code="${1:-130}"
     llama_warn "克隆被中断，正在清理..."
+    # 删除半成品目录期间屏蔽终止信号，避免 rm -rf 被再次到达的信号打断
+    trap '' SIGINT SIGTERM SIGHUP
     _cleanup_clone_artifacts "$LLAMA_CPP_SRC"
     llama_safe_exit "$exit_code"
+}
+
+# Usage: _path_abs_lexical <path>
+# 把路径解析为绝对词法路径：相对路径以 PWD 为基准，折叠 "." 与 ".." 段；不解析
+# 符号链接、不要求路径存在（目标目录可能已被删除）。仅用于前缀归属判断。
+_path_abs_lexical() {
+    local path="$1" out="" comp
+    if [[ "$path" != /* ]]; then
+        path="${PWD}/${path}"
+    fi
+    while [[ -n "$path" ]]; do
+        comp="${path%%/*}"
+        if [[ "$path" == */* ]]; then
+            path="${path#*/}"
+        else
+            path=""
+        fi
+        case "$comp" in
+            ''|.) ;;
+            ..) out="${out%/*}" ;;
+            *) out="${out}/${comp}" ;;
+        esac
+    done
+    printf '%s\n' "${out:-/}"
 }
 
 # Usage: _cleanup_stale_submodules
 # 清理"旧版本遗留"的子模块目录。安全契约（任一不满足即跳过，保守不删除）：
 #   1. 白名单必须成功构建——git ls-files 失败时 return 1，绝不按空白名单删除
-#   2. gitdir 指针必须指向 .git/modules/——worktree 的 .git 文件指向
-#      .git/worktrees/，未跟踪的用户 worktree 不是子模块残留（未跟踪文件
-#      经 _check_local_repo 的 --untracked-files=no 显式放行，清理不得删除）
+#   2. gitdir 指针必须指向本仓库自己的 .git/modules/ 之下——worktree 的 .git 文件
+#      指向 .git/worktrees/，未跟踪的用户 worktree 不是子模块残留；树内未跟踪的
+#      嵌套仓库（用户克隆进来的另一个项目）的子模块指向那个仓库自己的 .git/modules/，
+#      同样不是本仓库的残留（未跟踪文件经 _check_local_repo 的
+#      --untracked-files=no 显式放行，清理不得删除）
 _cleanup_stale_submodules() {
     local -A expected_paths
     local path
@@ -288,11 +357,24 @@ _cleanup_stale_submodules() {
         if [[ -n "${expected_paths[$mod_dir]+x}" ]]; then
             continue
         fi
-        local gitdir_target
+        local gitdir_target gitdir_abs
         gitdir_target=$(sed -n 's/^gitdir: //p' "${LLAMA_CPP_SRC}/${gitlink}" 2>/dev/null || true)
         case "$gitdir_target" in
             */.git/modules/*) ;;
             *) continue ;;  # 非子模块 gitdir（worktree/空文件等）——不删除
+        esac
+        # 指针必须落在本仓库自己的 .git/modules/ 之内：上面的模式对任何仓库的子模块
+        # 都成立——嵌套仓库里已初始化的子模块同样写着 gitdir: ../.git/modules/<name>，
+        # 仅凭模式会把它的子模块工作树（含本地修改）当作残留 rm -rf。相对指针以该
+        # .git 文件所在目录为基准解析；绝对指针（旧版 git 写入的形态）原样规范化
+        if [[ "$gitdir_target" == /* ]]; then
+            gitdir_abs=$(_path_abs_lexical "$gitdir_target")
+        else
+            gitdir_abs=$(_path_abs_lexical "${LLAMA_CPP_SRC}/${mod_dir}/${gitdir_target}")
+        fi
+        case "$gitdir_abs" in
+            "${LLAMA_CPP_SRC}/.git/modules/"*) ;;
+            *) continue ;;  # 指向其他仓库的 .git/modules——不是本仓库的残留
         esac
         llama_info "清理旧子模块残留: ${mod_dir}"
         # shellcheck disable=SC2115
@@ -404,8 +486,11 @@ _print_success_summary() {
 # 失败时返回非零且 stdout 无输出；一切日志走 stderr（>&2），调用点用
 # parsed=$(_fetch_latest_release) 捕获时不会混入日志。
 
-# Usage: _fetch_latest_release [include_prerelease]
+# Usage: _fetch_latest_release [include_prerelease] [curl_tmp_file]
 # 显式 seam：gh 可用时先走 gh adapter（失败回退 curl），否则直接 curl adapter。
+# [curl_tmp_file]：调用方（_resolve_target）在父 shell 创建并登记给退出漏斗的临时
+# 文件，原样转给 curl adapter——本 seam 在命令替换的子 shell 里运行，子 shell 内的
+# 任何登记对父 shell 的 llama_safe_exit 都不可见。
 # include_prerelease=1 时目标为最新版本含 pre-release（列表端点滤 draft 后
 # 自选最新）；缺省/0 为最新正式 release（GitHub "Latest" 语义：排除
 # pre-release 与 draft），两条路径均不改缺省行为。
@@ -421,7 +506,7 @@ _fetch_latest_release() {
     else
         llama_warn "gh 未安装，使用 curl 直接访问 API" >&2
     fi
-    _fetch_latest_release_curl "$include_prerelease"
+    _fetch_latest_release_curl "$include_prerelease" "${2:-}"
 }
 
 # Usage: _fetch_latest_release_gh [include_prerelease]
@@ -456,10 +541,14 @@ _fetch_latest_release_gh() {
     printf '%s' "$json" | _parse_release_json tagName targetCommitish publishedAt url
 }
 
-# Usage: _fetch_latest_release_curl [include_prerelease]
+# Usage: _fetch_latest_release_curl [include_prerelease] [tmp_file]
 # curl adapter：成功输出 TAB 行，失败返回 1（不写任何全局）。
+# [tmp_file] 给定时直接使用且不删除（由调用方在命令替换返回后清理，查询期间被
+# 中断则由父 shell 的退出漏斗清理）；没给（直接调用/测试）时自建自清。
 _fetch_latest_release_curl() {
     local include_prerelease="${1:-0}"
+    local tmp="${2:-}"
+    local owns_tmp=0
     if ! command -v curl &>/dev/null; then
         llama_err "需要 curl 命令，请先安装"
         return 1
@@ -473,32 +562,35 @@ _fetch_latest_release_curl() {
     else
         api_url="https://api.github.com/repos/${REPO}/releases/latest"
     fi
-    local tmp
-    # mktemp 失败必须显式诊断：本函数经 if 条件调用（_fetch_latest_release →
-    # _resolve_target），函数体内 set -e 失效——裸赋值失败后空 tmp 会让后续
-    # curl 写空路径失败，把临时文件故障误诊为网络问题（与 common.sh 的
-    # mktemp || var="" 防护契约对齐；此处无临时文件无法工作，直接返回失败）
-    tmp=$(mktemp "${TMPDIR:-/tmp}/llama_release.XXXXXX.json" 2>/dev/null) || {
-        llama_err "无法创建临时文件（${TMPDIR:-/tmp} 不可写或空间不足？）"
-        return 1
-    }
+    if [[ -z "$tmp" ]]; then
+        # mktemp 失败必须显式诊断：本函数经 if 条件调用（_fetch_latest_release →
+        # _resolve_target），函数体内 set -e 失效——裸赋值失败后空 tmp 会让后续
+        # curl 写空路径失败，把临时文件故障误诊为网络问题（与 common.sh 的
+        # mktemp || var="" 防护契约对齐；此处无临时文件无法工作，直接返回失败）
+        tmp=$(mktemp "${TMPDIR:-/tmp}/llama_release.XXXXXX.json" 2>/dev/null) || {
+            llama_err "无法创建临时文件（${TMPDIR:-/tmp} 不可写或空间不足？）"
+            return 1
+        }
+        owns_tmp=1
+    fi
     # 注意：此处不使用 RETURN trap 清理 $tmp —— bash 的 RETURN trap 不限定于
     # 当前函数，设置后会持续到脚本结束并在其后每个函数返回时触发（全局泄漏，
-    # 还会覆盖其它 RETURN trap）。改为在每条退出路径显式 rm -f。
+    # 还会覆盖其它 RETURN trap）。自建的临时文件在每条退出路径显式删除；调用方
+    # 提供的由调用方负责（父 shell 的 _LLAMA_RUN_SILENT_TMP 登记）。
 
     local http_code
     http_code=$(curl -sL --connect-timeout "${CURL_CONNECT_TIMEOUT}" --max-time "${CURL_MAX_TIME}" \
         -o "$tmp" -w "%{http_code}" \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
-        "$api_url") || { rm -f "$tmp"; return 1; }
+        "$api_url") || { _release_tmp_cleanup "$tmp" "$owns_tmp"; return 1; }
 
     if [[ "$http_code" != "200" ]]; then
         llama_err "GitHub API 请求失败 (HTTP ${http_code})"
         if [[ -s "$tmp" ]]; then
             cat "$tmp" >&2 || true
         fi
-        rm -f "$tmp"
+        _release_tmp_cleanup "$tmp" "$owns_tmp"
         return 1
     fi
 
@@ -507,12 +599,33 @@ _fetch_latest_release_curl() {
     # pre-release 模式由选择器从数组中选行并格式化，输出形态一致
     local parsed
     if [[ "$include_prerelease" == "1" ]]; then
-        parsed=$(_pick_latest_release_rest < "$tmp") || { rm -f "$tmp"; return 1; }
+        parsed=$(_pick_latest_release_rest < "$tmp") || { _release_tmp_cleanup "$tmp" "$owns_tmp"; return 1; }
     else
-        parsed=$(_parse_release_json tag_name target_commitish published_at html_url < "$tmp") || { rm -f "$tmp"; return 1; }
+        parsed=$(_parse_release_json tag_name target_commitish published_at html_url < "$tmp") || { _release_tmp_cleanup "$tmp" "$owns_tmp"; return 1; }
     fi
-    rm -f "$tmp"
+    _release_tmp_cleanup "$tmp" "$owns_tmp"
     printf '%s\n' "$parsed"
+}
+
+# Usage: _release_tmp_cleanup <tmp> <owns_tmp 0|1>
+# 删除 curl adapter 自建的临时文件；调用方提供的（<owns_tmp>=0）不动
+_release_tmp_cleanup() {
+    if [[ "$2" -eq 1 ]]; then
+        rm -f -- "$1"
+    fi
+}
+
+# Usage: _arm_readonly_traps
+# 只读阶段（前置检查/release 查询，以及首装 clone 之后）的中断处置：干净退出——
+# 源码尚未被触碰，无需回滚；但须经 llama_safe_exit 走统一退出漏斗（放锁 + 清理
+# 已登记的临时文件），而不是被信号按默认处置直接杀死（release 查询期间中断曾把
+# llama_release.*.json 遗留在 $TMPDIR，已实证）。_update_source 随后以
+# _cleanup_on_interrupt 覆盖；不注册 _cleanup_on_interrupt 是刻意的——只读阶段
+# 中断不应触发对未修改树的回滚
+_arm_readonly_traps() {
+    trap 'llama_safe_exit 130' SIGINT
+    trap 'llama_safe_exit 143' SIGTERM
+    trap 'llama_safe_exit 129' SIGHUP
 }
 
 # --- 子函数 --------------------------------------------------
@@ -604,12 +717,14 @@ _ensure_source_repo() {
     # clone 成功后立即解除（后续由 _update_source 注册 _cleanup_on_interrupt 接管）
     trap '_cleanup_on_clone_interrupt 130' SIGINT
     trap '_cleanup_on_clone_interrupt 143' SIGTERM
+    trap '_cleanup_on_clone_interrupt 129' SIGHUP  # 终端关闭/SSH 断线
 
     local clone_rc=0
     llama_with_network_context "克隆 llama.cpp 源码" \
         _clone_repo "$url" "$LLAMA_CPP_SRC" || clone_rc=$?
 
-    trap - SIGINT SIGTERM
+    # clone 结束：回到只读阶段的中断处置（release 查询尚未开始）
+    _arm_readonly_traps
 
     if [[ "$clone_rc" -ne 0 ]]; then
         _cleanup_clone_artifacts "$LLAMA_CPP_SRC"
@@ -733,7 +848,10 @@ _check_local_repo() {
     normalized_expected=$(_remote_repo_slug "$REPO_URL")
     if [[ "$normalized_remote" != "$normalized_expected" ]]; then
         llama_warn "远程 origin 与预期不一致"
-        llama_detail "当前: ${actual_remote}"
+        # 打印前抹去 userinfo：origin URL 可能内嵌访问令牌，或被 url.<u>.insteadOf
+        # 重写注入令牌——`git remote get-url` 原样返回并展开重写，直接回显等于把
+        # 令牌写进终端与重定向的日志（已实证）
+        llama_detail "当前: $(_redact_url "$actual_remote")"
         llama_detail "预期: ${REPO_URL}"
         llama_warn "如果 origin 是 fork，可能无法获取上游最新 release"
     fi
@@ -771,11 +889,24 @@ _resolve_target() {
         else
             llama_info "正在查询 GitHub 最新发布版本..."
         fi
-        # C5：选择逻辑（gh→curl 回退）收在 seam 内部；此处只消费 TAB 行
-        local parsed
-        if ! parsed=$(_fetch_latest_release "$include_prerelease"); then
+        # C5：选择逻辑（gh→curl 回退）收在 seam 内部；此处只消费 TAB 行。
+        # curl adapter 的临时文件必须由本 shell（父 shell）创建并登记给退出漏斗：
+        # adapter 在命令替换的子 shell 里运行，在那里登记对 llama_safe_exit 不可见——
+        # 查询期间被中断（只读阶段 trap → llama_safe_exit）时，
+        # llama_release.*.json 仍会遗留在 $TMPDIR
+        local parsed rel_tmp
+        rel_tmp=$(mktemp "${TMPDIR:-/tmp}/llama_release.XXXXXX.json" 2>/dev/null) || {
+            llama_err "无法创建临时文件（${TMPDIR:-/tmp} 不可写或空间不足？）"
+            llama_die "无法获取最新版本信息"
+        }
+        _LLAMA_RUN_SILENT_TMP="$rel_tmp"
+        if ! parsed=$(_fetch_latest_release "$include_prerelease" "$rel_tmp"); then
+            rm -f -- "$rel_tmp"
+            unset _LLAMA_RUN_SILENT_TMP
             llama_die "无法获取最新版本信息"
         fi
+        rm -f -- "$rel_tmp"
+        unset _LLAMA_RUN_SILENT_TMP
         IFS=$'\t' read -r rel_tag rel_commit rel_date rel_url <<< "$parsed"
         llama_ok "查询成功"
     fi
@@ -823,8 +954,12 @@ _resolve_target() {
             llama_ok "本地已在该版本 (${release_tag})，无需更新源码"
             need_source_update=0
         fi
-    elif [[ ${#rel_commit} -ge 7 ]] && [[ "$(git -C "$LLAMA_CPP_SRC" rev-parse --verify "${rel_commit}^{commit}" 2>/dev/null)" == "$current_commit" ]]; then
-        # 一条路径同时覆盖完整 SHA 与可解析 commitish（分支名/短 SHA）
+    elif llama_is_commit_sha "$rel_commit" && [[ "$(git -C "$LLAMA_CPP_SRC" rev-parse --verify "${rel_commit}^{commit}" 2>/dev/null)" == "$current_commit" ]]; then
+        # 一条路径同时覆盖完整 SHA 与短 SHA（7-40 位 hex，与 _update_source 同一规则）。
+        # 仅限 hex：release 查询的 target_commitish 若是分支名，本地同名分支是 fetch
+        # 之前的旧引用，与 HEAD 相等并不代表已是 release tag 所指的 commit——放行会
+        # 误报"本地已是最新"并跳过整个更新（已实证）；分支名一律走更新路径，由
+        # _update_source 按 refs/tags/<tag> 解析
         llama_ok "本地已是最新 commit (${rel_short})，无需更新源码"
         need_source_update=0
     fi
@@ -856,6 +991,7 @@ _update_source() {
     # 的同一处理串无法区分信号）
     trap '_cleanup_on_interrupt 130' SIGINT
     trap '_cleanup_on_interrupt 143' SIGTERM
+    trap '_cleanup_on_interrupt 129' SIGHUP  # 终端关闭/SSH 断线：同样须回滚已切换的源码
 
     llama_info "正在从远程仓库拉取最新引用..."
 
@@ -985,9 +1121,19 @@ _build_with_rollback() {
     llama_release_lock
     # 直跑（不经 llama_run_silent）：build.sh 的日志与编译进度流式可见——
     # 静默包装会使 30-60 分钟的真实构建期间控制台零输出（无法区分卡死与
-    # 编译中）；|| 捕获退出码供分支决策，失败输出已在终端可见，无需转储
-    local build_status=0
-    bash "$BUILD_SCRIPT" || build_status=$?
+    # 编译中）；退出码经 wait 原样返回供分支决策，失败输出已在终端可见，无需转储
+    # 后台启动 + wait（_llama_spawn_long）：前台命令期间到达的 trapped 信号要等该
+    # 命令结束才执行 handler——只发给本进程 PID 的 SIGTERM/SIGINT 既到不了
+    # build.sh，回滚也要等 30-60 分钟的构建自然结束才触发，而构建成功后延迟触发的
+    # 回滚会留下"源码=旧版本、build/=新版本"的不一致状态（已实证）。wait 可被
+    # trapped 信号即时打断，_cleanup_on_interrupt 经 _long_child_pid 停止 build.sh
+    # 进程组（build.sh 自身的 trap 负责清理其编译子进程与未完成目录）后再回滚。
+    # _long_child_pid 是本函数的局部变量：信号只会打断本函数执行期间的 wait，
+    # trap handler 经动态作用域读得到
+    local build_status=0 _long_child_pid=""
+    _llama_spawn_long _long_child_pid bash "$BUILD_SCRIPT"
+    wait "$_long_child_pid" || build_status=$?
+    _long_child_pid=""
 
     # build.sh 已退出：若构建成功，事务核心（源码已切到新版本 + 构建通过）已
     # 提交，立即解除中断 trap——否则下方到 _print_success_summary 前的窗口期
@@ -1003,7 +1149,19 @@ _build_with_rollback() {
         # 失败误判为更新失败）。按普通构建失败处理；未完成构建目录已由
         # build.sh 自身的 trap 清理。中断 trap 亦无需解除——llama_die 经
         # llama_safe_exit 统一解除
+        if [[ "$build_status" -eq "$LLAMA_EXIT_LOCK_BUSY" ]]; then
+            llama_die "另一进程正在构建（文件锁被占用），本次未重新构建，源码未改动" "$LLAMA_EXIT_LOCK_BUSY"
+        fi
         llama_die "重新构建失败 (退出码: ${build_status})，源码未改动"
+    elif [[ "$build_status" -eq "$LLAMA_EXIT_LOCK_BUSY" ]]; then
+        # 锁被占用 ≠ 构建失败：本进程在上方释放锁与子进程 build.sh 取锁之间交接，
+        # 窗口内抢到锁的是另一个 build.sh/update.sh，它要跑 30-60 分钟——等到
+        # 300 秒超时后无锁回滚，会把源码树从它脚下切回旧 commit（已实证）。
+        # 源码已切到目标版本且正被持锁进程使用：不回滚，以锁被占用的专属退出码退出
+        llama_err "build.sh 无法获取文件锁：另一进程正在构建，本次更新未完成"
+        llama_warn "不回滚：持锁进程正在当前（已切换到目标版本的）源码树上工作"
+        llama_detail "源码保持在 ${release_tag}；待持锁进程结束后重新运行: bash update.sh"
+        llama_safe_exit "$build_status"
     fi
 
     # 更新前的版本优先使用 tag，获取不到时回退到 commit id
@@ -1023,9 +1181,12 @@ _build_with_rollback() {
         llama_release_lock
         llama_warn "新版本构建失败，尝试在回滚版本上重新构建..."
         llama_step "回滚后重新构建..."
-        # 直跑：与首次构建同理，回滚后重建的进度同样需要流式可见
+        # 直跑：与首次构建同理，回滚后重建的进度同样需要流式可见；后台启动 + wait
+        # 的理由同上（中断须能及时停止构建再回滚）
         local rollback_build_status=0
-        bash "$BUILD_SCRIPT" || rollback_build_status=$?
+        _llama_spawn_long _long_child_pid bash "$BUILD_SCRIPT"
+        wait "$_long_child_pid" || rollback_build_status=$?
+        _long_child_pid=""
         if [[ "$rollback_build_status" -ne 0 ]]; then
             llama_err "回滚后构建也失败"
             _print_recovery_steps
@@ -1057,6 +1218,8 @@ main() {
     _parse_args target_version include_prerelease "$@"
     # 文件锁在参数解析之后获取（--help/--version 不受锁占用影响）
     llama_acquire_lock || llama_die "无法获取文件锁"
+    # 持锁之后即注册只读阶段的中断处置：此后任何阶段的退出都经统一退出漏斗
+    _arm_readonly_traps
     llama_activate_conda  # 激活 conda 环境（确保 python3/git 等可用）
     _ensure_source_repo "$REPO_URL"   # 首次使用：目录缺失/为空时自动克隆（持锁状态下）
     _normalize_src_path

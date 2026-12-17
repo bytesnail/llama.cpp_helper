@@ -2,7 +2,8 @@
 # ============================================================
 # common.sh — 共享工具函数库
 # 所有辅助脚本的共享工具
-# 要求：Bash >= 4.2（变量测试 [[ -v ]]）
+# 要求：Bash >= 4.2（项目声明的兼容下限；早期依赖的 [[ -v ]] 用法已移除，
+# 现由 declare -A / local -A 关联数组与 ${var,,} 等更早引入的特性构成实际依赖）
 # ============================================================
 
 # --- 防止重复 source -----------------------------------------
@@ -18,8 +19,8 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 fi
 
 # --- 颜色 ----------------------------------------------------
-# 颜色变量名清单（单一来源）：驱动 llama_save_colors / llama_restore_colors，
-# 消除此前 common.sh 与 run_env.sh 各维护一份副本的重复。
+# 颜色变量名清单（单一来源）：驱动 llama_save_colors / llama_load_colors /
+# llama_restore_colors，消除此前 common.sh 与 run_env.sh 各维护一份副本的重复。
 readonly _LLAMA_COLOR_VARS=(RED GREEN YELLOW CYAN BLUE BOLD NC)
 
 # Usage: llama_save_colors
@@ -46,28 +47,50 @@ llama_restore_colors() {
     done
 }
 
-# source 时自动保存调用者已有的同名变量（防重复 source 守卫保证只执行一次），
-# 使 run_env.sh 退出时的 llama_restore_colors 能真正恢复父 shell 原值，
-# 而不是无条件 unset 销毁用户预设（unset 与空串不做区分，恢复为空串）。
-llama_save_colors
+# Usage: llama_load_colors
+# 定义颜色变量（仅 stdout 为终端时着色），并把定义前的当前值存入保存槽，供
+# llama_restore_colors 恢复。
+# 保存槽已有待恢复值（_LLAMA_SAVED_* 仍存在）时不覆盖：连续两次调用不得把上一轮
+# 定义的颜色误存为"调用者原值"，否则 restore 会把真正的原值换成中间态。
+# 调用方：
+#   - common.sh 被 source 时自动调用一次（保存调用者已有的同名变量，使 run_env.sh
+#     退出时的 llama_restore_colors 能恢复父 shell 原值，而不是 unset 销毁用户预设；
+#     unset 与空串不做区分，恢复为空串）
+#   - run_env.sh 在 source common.sh 之后无条件再调用一次：父 shell 已加载过
+#     common.sh 时该 source 是 no-op（防重复守卫），颜色既未重新保存也未按当前
+#     tty 重新定义；首次加载时保存槽待恢复，本次调用只重定义颜色
+llama_load_colors() {
+    local cvar saved_var pending=0
+    for cvar in "${_LLAMA_COLOR_VARS[@]}"; do
+        saved_var="_LLAMA_SAVED_${cvar}"
+        if [[ -n "${!saved_var+isset}" ]]; then
+            pending=1
+            break
+        fi
+    done
+    if (( ! pending )); then
+        llama_save_colors
+    fi
+    if [[ -t 1 ]]; then
+        RED='\033[0;31m'
+        GREEN='\033[0;32m'
+        YELLOW='\033[1;33m'
+        CYAN='\033[0;36m'
+        BLUE='\033[0;34m'
+        BOLD='\033[1m'
+        NC='\033[0m'
+    else
+        RED=''
+        GREEN=''
+        YELLOW=''
+        CYAN=''
+        BLUE=''
+        BOLD=''
+        NC=''
+    fi
+}
 
-if [[ -t 1 ]]; then
-    RED='\033[0;31m'
-    GREEN='\033[0;32m'
-    YELLOW='\033[1;33m'
-    CYAN='\033[0;36m'
-    BLUE='\033[0;34m'
-    BOLD='\033[1m'
-    NC='\033[0m'
-else
-    RED=''
-    GREEN=''
-    YELLOW=''
-    CYAN=''
-    BLUE=''
-    BOLD=''
-    NC=''
-fi
+llama_load_colors
 
 # --- 日志 ----------------------------------------------------
 # Usage: llama_detail <message>
@@ -142,9 +165,13 @@ llama_check_file() {
 
 # --- CPU 检测 ------------------------------------------------
 # Usage: llama_get_cpu_count
+# 输出可用 CPU 线程数。
+# nproc 前清掉 OMP_NUM_THREADS / OMP_THREAD_LIMIT（env -u）：GNU nproc 会把这两个变量
+# 当作可用核数——导出过它们的 shell（OpenBLAS/数值计算环境常见）里 build.sh 的 -j
+# 会被静默压到该值。清除不影响 nproc 对 CPU 亲和性/cgroup 的判断。
 llama_get_cpu_count() {
     local ncpu
-    ncpu=$(nproc 2>/dev/null) || \
+    ncpu=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null) || \
     ncpu=$(sysctl -n hw.ncpu 2>/dev/null) || \
     ncpu=$(grep -c ^processor /proc/cpuinfo 2>/dev/null) || \
     ncpu=4 # 回退 4：未知平台的保守默认值
@@ -398,7 +425,7 @@ llama_print_hardware_summary() {
         # NVLink 拓扑：topo -m 矩阵中 GPU 间互联类型，NV# 表示 # 条 NVLink 绑定
         local max_nv
         # || true：PCIe-only 多 GPU 系统中 grep 找不到 NV* 条目返回 1，
-        # pipefail+set -e 下会中止 build.sh（本函数由 build.sh:268 在 set -euo pipefail 下调用）。
+        # pipefail+set -e 下会中止 build.sh（build.sh 的 main() 在 set -euo pipefail 下调用本函数）。
         # sort -uV（版本排序）：混合拓扑中 NV12 字典序小于 NV2，
         # 字典序 sort -u | tail -1 会错取 NV2；按数值排序取最大绑定数。
         max_nv=$(nvidia-smi topo -m 2>/dev/null | grep -oE 'NV[0-9]+' | sort -uV | tail -1 || true)
@@ -444,7 +471,7 @@ llama_activate_conda() {
         return 0
     fi
 
-    local conda_root=""
+    local conda_root="" conda_exe_root=""
 
     if [[ -n "${CONDA_EXE:-}" && -x "$CONDA_EXE" ]]; then
         # readlink -f 先解析符号链接：conda 经 symlink 暴露（如
@@ -454,6 +481,15 @@ llama_activate_conda() {
         local conda_exe_real
         conda_exe_real=$(readlink -f "$CONDA_EXE" 2>/dev/null || true)
         conda_root="$(cd "$(dirname "${conda_exe_real:-$CONDA_EXE}")/.." 2>/dev/null && pwd)" || true
+    fi
+    # CONDA_EXE 也可能是包装脚本/入口点（pip 安装的 conda、手写 wrapper）而非安装
+    # 目录里的符号链接——其所在目录的上一级并不是安装根。推导结果里找不到 conda.sh
+    # 时不直接采信：记下来供下方找不到其他安装时诊断，继续走候选目录与
+    # conda info --base；此前直接采信，只警告"缺少 shell 初始化脚本"并软跳过，
+    # 真实安装里的环境不会被激活（已实证）
+    if [[ -n "$conda_root" && ! -f "${conda_root}/etc/profile.d/conda.sh" ]]; then
+        conda_exe_root="$conda_root"
+        conda_root=""
     fi
 
     if [[ -z "$conda_root" ]]; then
@@ -481,6 +517,11 @@ llama_activate_conda() {
     fi
 
     if [[ -z "$conda_root" ]]; then
+        # CONDA_EXE 推导出的目录不含 conda.sh 且没有其他可用安装：保留诊断，
+        # 让"conda 在 PATH 上却无法激活"的原因可见
+        if [[ -n "$conda_exe_root" ]]; then
+            llama_warn "找到 conda 安装 (${conda_exe_root}) 但缺少 shell 初始化脚本（CONDA_EXE 可能是包装脚本？），且未找到其他 conda 安装"
+        fi
         return 0
     fi
 
@@ -768,21 +809,75 @@ llama_check_disk_space() {
 }
 
 # --- 信号陷阱管理 --------------------------------------------
+# 入口脚本统一处理的终止信号：SIGINT（Ctrl-C，退出码 130）、SIGTERM（kill/监管器，
+# 143）、SIGHUP（终端关闭/SSH 断线，129）。SIGHUP 必须在列：关闭终端窗口或断线是
+# 长时构建最常见的中断方式，按默认处置脚本会直接死亡——未完成构建不清理、源码不回滚。
 # Usage: llama_setup_trap <cleanup_command>
-# 注册 SIGINT 和 SIGTERM 处理函数
+# 注册 SIGINT/SIGTERM/SIGHUP 处理函数
 llama_setup_trap() {
     local cleanup_cmd="$1"
     if [[ -z "$cleanup_cmd" ]]; then
         return 1
     fi
     # shellcheck disable=SC2064  # 有意为之：在定义时展开 $cleanup_cmd，而非信号触发时
-    trap "$cleanup_cmd" SIGINT SIGTERM
+    trap "$cleanup_cmd" SIGINT SIGTERM SIGHUP
 }
 
 # Usage: llama_cleanup_trap
 # 将信号处理函数重置为默认值
 llama_cleanup_trap() {
-    trap - SIGINT SIGTERM
+    trap - SIGINT SIGTERM SIGHUP
+}
+
+# --- 长时子进程（可被信号及时打断）-----------------------------
+# bash 对前台命令期间到达的 trapped 信号，要等该命令结束才执行 handler：只发给脚本
+# 自身 PID 的 SIGTERM/SIGINT（kill <pid>、只信号主进程的监管器）既到不了子进程，
+# 清理/回滚也要等 30-60 分钟的构建自然结束才触发（已实证）。后台启动 + wait 后，
+# wait 可被 trapped 信号即时打断，handler 经 _llama_stop_child 转发并回收子进程。
+_llama_setsid_bin="$(command -v setsid 2>/dev/null || true)"
+readonly _LLAMA_SETSID_BIN="${_llama_setsid_bin}"
+unset _llama_setsid_bin
+
+# Usage: _llama_spawn_long <pid_out_var> <command> [args...]
+# 后台启动外部命令 <command>（stdout/stderr 仍直连调用者，输出流式可见），pid 经
+# printf -v 写入 <pid_out_var>（调用点须先 local 声明，动态作用域下才会写进局部变量）。
+# setsid 可用且脚本未开启作业控制时经 setsid 启动：子进程成为新会话/进程组首进程
+# （非组长进程上 setsid 原地 exec，pid 不变），信号 trap 可按进程组整体转发
+# （cmake → ninja → 编译器）；否则裸后台启动，只能终止直接子进程。
+# <command> 须是外部命令——setsid 无法 exec shell 函数。
+# 误用（缺失/非法变量名、保留前缀 _sl_）返回 2。
+_llama_spawn_long() {
+    local _sl_pid_var="${1:-}"
+    shift
+    if ! _llama_validate_out_var "$_sl_pid_var" "_sl_"; then
+        llama_err "_llama_spawn_long: 无效或保留的输出变量名: ${_sl_pid_var:-<空>}"
+        return 2
+    fi
+    printf -v "$_sl_pid_var" '%s' ""
+    if [[ $- != *m* && -n "${_LLAMA_SETSID_BIN:-}" && -x "$_LLAMA_SETSID_BIN" ]]; then
+        "$_LLAMA_SETSID_BIN" "$@" &
+    else
+        "$@" &
+    fi
+    printf -v "$_sl_pid_var" '%s' "$!"
+}
+
+# Usage: _llama_stop_child <pid> <exit_code>
+# 停止并回收 _llama_spawn_long 启动的子进程：<exit_code> 为 130 时转发 SIGINT
+# （Ctrl-C 语义），否则转发 SIGTERM。先按进程组转发，失败（未经 setsid 启动）时
+# 退化为仅终止直接子进程；随后 wait 回收，保证调用方后续的清理不会与仍在写盘的
+# 子进程并发。<pid> 为空时无操作。恒返回 0。
+_llama_stop_child() {
+    local pid="${1:-}"
+    local exit_code="${2:-143}"
+    local sig=TERM
+    if [[ "$exit_code" -eq 130 ]]; then
+        sig=INT
+    fi
+    [[ -n "$pid" ]] || return 0
+    kill -s "$sig" -- "-${pid}" 2>/dev/null || kill -s "$sig" -- "${pid}" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    return 0
 }
 
 # --- 网络上下文包装 ------------------------------------------
@@ -915,6 +1010,7 @@ declare -ar _LLAMA_OUT_VAR_DENY=(
     BASH_SOURCE FUNCNAME BASHPID BASHOPTS SHELLOPTS
     UID EUID PPID GROUPS RANDOM SECONDS LINENO DIRSTACK PIPESTATUS
     LOCK_FD incremental _CLEANUP_DONE _BUILD_TOUCHED _BUILD_COMMITTED
+    _interrupt_handling
 )
 # Usage: llama_out_var_denylisted <name>
 # <name> 在 out-param 保留名单（_LLAMA_OUT_VAR_DENY）中时返回 0，否则返回 1。
@@ -968,8 +1064,8 @@ llama_return_or_exit() {
 # --- 初始化/引用/帮助辅助 ------------------------------------
 # SCRIPT_DIR 由各入口脚本在 source common.sh 之前内联解析（见 build.sh /
 # update.sh 顶部）；run_env.sh 刻意不设置 SCRIPT_DIR——source 场景下赋值
-# 会覆写父 shell 的同名变量（dotfiles 常用名），其 run_env.sh:40-47 注释
-# 记录了该决定。
+# 会覆写父 shell 的同名变量（dotfiles 常用名）。它对 config.sh 的少量需求
+# （版本号、conda 环境名默认值）一律经子 shell 读取，不向父 shell 引入脚本级变量。
 
 # 帮助文本标签遵循文件顶部定义的语言策略。
 

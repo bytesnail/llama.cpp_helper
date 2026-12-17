@@ -2,7 +2,7 @@
 
 针对 [llama.cpp](https://github.com/ggml-org/llama.cpp) 的自动化构建与管理工具集，面向双路 NVIDIA RTX 2080 Ti (NVLink) 工作站优化。
 
-**版本：** 1.1.0
+**版本：** 1.2.0
 
 > 开发者内部参考（架构、命名约定、反模式、安全特性）：参见 [AGENTS.md](AGENTS.md)
 
@@ -34,11 +34,11 @@
 
 | 依赖 | 说明 |
 |------|------|
-| Bash ≥ 4.2 | 需要关联数组 `declare -A` 和 `[[ -v ]]` 变量测试 |
+| Bash ≥ 4.2 | 项目声明的最低版本（用到关联数组 `declare -A` / `local -A`、`${var,,}` 等特性） |
 | CMake ≥ 3.20 | CMake 最低版本（llama.cpp 要求） |
 | Ninja | 构建工具（或 `ninja-build`） |
 | GCC / G++ ≥ 12.0 | C/C++ 编译器（GCC 12.x 已验证兼容 CUDA 13.0） |
-| CUDA Toolkit | 需 `nvcc` 可用。本机刻意钉住 **CUDA 13.0**（经 conda 环境 `llama.cpp` 提供；驱动 580.119.02 认证上限即 13.0，**升级 CUDA 前须先升驱动**） |
+| CUDA Toolkit | 需 `nvcc` 可用。本机经 conda 环境 `llama.cpp` 提供（当前为 CUDA 13.2，精确版本以 [envs/llama.cpp/README.md](envs/llama.cpp/README.md) 为准；驱动 595.91.07 认证上限即 13.2，**升级 CUDA 前须先升驱动**） |
 | OpenBLAS | `libopenblas-dev` 开发包 |
 | Python 3 | JSON 解析（update.sh）及 OpenBLAS 运行时验证（build.sh） |
 | `gh` | GitHub CLI（update.sh 优先使用，未安装时回退到 `curl`） |
@@ -127,6 +127,7 @@ bash build.sh -i
 
 ```
 ./
+├── AGENTS.md         # 开发者指南（架构、约定、反模式；CLAUDE.md 为其软链接）
 ├── config.sh         # 配置层：路径、常量、构建参数（source-only）
 ├── common.sh         # 工具层：日志、锁、信号、磁盘、GPU 检测（source-only）
 ├── build.sh          # 构建入口（CMake + Ninja + OpenBLAS + CUDA）
@@ -138,6 +139,7 @@ bash build.sh -i
 ├── .editorconfig     # EditorConfig 统一编辑器配置
 ├── .gitignore          # Git 忽略规则
 ├── LICENSE             # MIT 许可证
+├── envs/llama.cpp/   # 本机 conda 环境记录（CUDA/NCCL 等精确版本以该处为准）
 └── tests/            # bats-core 测试套件
     ├── test_helper.bash
     ├── test_common.bats
@@ -180,7 +182,7 @@ bash build.sh       # 完整重新构建（清理 + 配置 + 编译 + 验证）
 bash build.sh -i    # 增量构建（保留 build 目录，仅重新编译变更）
 ```
 
-**安全特性：** 文件锁、磁盘空间预检查（≥10GB）、信号处理（中断时自动清理未完成构建）、构建标记（`.build-stamp` 记录源码 commit，供 `update.sh` 检测过期构建）。
+**安全特性：** 文件锁（被其他进程持有时以退出码 3 退出）、磁盘空间预检查（≥10GB）、信号处理（SIGINT/SIGTERM/SIGHUP：中断时停止编译子进程并清理未完成构建目录，清理在持锁状态下执行）、构建标记（`.build-stamp` 记录源码 commit，供 `update.sh` 检测过期构建；`-i` 增量构建开始前使旧标记失效，失败的增量构建不会被误判为最新）。
 
 **构建验证：**
 - 检查 `llama-cli` 和 `llama-server` 二进制文件存在性及大小
@@ -202,7 +204,7 @@ bash update.sh 1a2b3c4 # 更新到指定 commit（7-40 位 SHA）
 
 > 缺省目标为 GitHub "Latest" 语义下的最新**正式** release（自动排除 pre-release 与 draft）。上游 llama.cpp 以 `bXXXX` 形式高频发布 pre-release、低频发布 `v0.X.0` 正式版——需要跟进 pre-release 时加 `-p`（或 `--pre-release`）；查询在列表端点滤除 draft 后按发布时间取最新。
 
-**安全特性：** 文件锁、未提交更改检查（含子模块脏状态检查）、远程 origin 验证、构建失败自动回滚（含详细恢复指导；仅源码已更新的场景——纯重建失败不回滚，源码本就未动）、中断信号处理（源码修改阶段 SIGINT/SIGTERM 时自动恢复原始版本；查询阶段中断即干净退出）、旧子模块残留自动清理。
+**安全特性：** 文件锁、未提交更改检查（含子模块脏状态检查）、远程 origin 验证（打印 origin 时抹去内嵌凭据）、构建失败自动回滚（含详细恢复指导；仅源码已更新的场景——纯重建失败不回滚，源码本就未动；`build.sh` 取不到锁不回滚）、中断信号处理（源码修改阶段 SIGINT/SIGTERM/SIGHUP 时停止构建并自动恢复原始版本，回滚期间再次中断不会打断；查询阶段中断即干净退出）、旧子模块残留自动清理（只删除 gitdir 指向本仓库 `.git/modules/` 的残留，树内未跟踪的其他仓库及其子模块不受影响）。
 
 **更新流程：**
 1. 前置检查（工具、仓库、未提交更改）
@@ -210,7 +212,7 @@ bash update.sh 1a2b3c4 # 更新到指定 commit（7-40 位 SHA）
 3. 版本对比（已是最新则检查构建完整性，无需操作则自动跳过）
 4. 拉取 → checkout → 清理旧子模块残留 → 同步子模块
 5. 调用 `build.sh` 构建（输出流式可见）
-6. 构建失败 → 源码已更新时自动回滚 + 回滚后重新构建（退出码 2）；纯重建失败不回滚（源码未动，退出码 1）
+6. 构建失败 → 源码已更新时自动回滚 + 回滚后重新构建（退出码 2）；纯重建失败不回滚（源码未动，退出码 1）；`build.sh` 因文件锁被其他进程占用而未启动时不回滚（退出码 3，源码保持在目标版本）
 
 ### pr_env.sh — 隔离 PR 测试环境
 
@@ -225,14 +227,14 @@ bash pr_env.sh --help           # 查看帮助
 
 默认源码目录为与 `LLAMA_CPP_SRC` 同级的 `llama.cpp-pr<PR号>`（例如默认源码在本项目同级 `../llama.cpp` 时，PR 目录为 `../llama.cpp-pr<PR号>`），可用 `--src DIR` 覆盖。
 
-**隔离机制：** 调用 `build.sh` 时自动注入 `LLAMA_CPP_SRC`、`BUILD_DIR` 和独立的 `LOCK_FILE`（`llama_cpp_helper-pr<PR号>-<UID>.lock`），因此可与主环境并存，互不覆盖源码或构建产物。
+**隔离机制：** 调用 `build.sh` 时自动注入 `LLAMA_CPP_SRC`、`BUILD_DIR`、`BUILD_BIN_DIR`、`BUILD_STAMP` 和独立的 `LOCK_FILE`（`llama_cpp_helper-pr<PR号>-<UID>.lock`），因此可与主环境并存，互不覆盖源码、构建产物或主环境的构建标记。`create`/`update` 的 PR head 拉取与检出的整个过程持有该 PR 锁（与同一 PR 的并发操作及正在进行的构建互斥），调用 `build.sh` 前释放。
 
 > **⚠️ 不要对 PR 隔离环境运行 `update.sh`**——它按 GitHub release tag 解析目标版本，会把 PR commit 切换掉。PR 更新请用 `pr_env.sh update <PR号>`（或手动 fetch `refs/pull/<PR号>/head` 后执行 `build.sh -i`）。
 
 **行为说明：**
 
 - `create` 优先从本地 `LLAMA_CPP_SRC` 克隆（快且省流量），本地不可用时回退到上游 `REPO_URL`；目标目录已存在且非空时拒绝覆盖。
-- `update` 先检查工作区是否干净（有未提交更改则拒绝），再从上游拉取 `refs/pull/<PR号>/head`；head 未变化时直接退出，不触发重建。
+- `update` 先检查工作区是否干净（有未提交更改则拒绝），再从上游拉取 `refs/pull/<PR号>/head`；head 未变化时直接退出，不触发重建。若当前停在本脚本创建的 `pr-<PR号>` 分支上，会先脱离为 detached HEAD（git 不允许 fetch 更新已检出的分支）。
 - PR head 被检出为 detached HEAD；`.build-stamp` 记录实际构建的 commit，便于追溯。
 - GitHub 通常保留已关闭/已合并 PR 的 `refs/pull/<N>/head`，但本脚本面向持续跟随 open PR 的场景。
 
@@ -249,6 +251,8 @@ source run_env.sh --status  # 查看硬件信息 + 环境变量 + GPU 运行时�
 > **⚠️ 必须使用 `source` 执行**，直接运行 `bash run_env.sh` 会报错退出。`source` 确保变量在当前 shell 中生效。
 
 > **在脚本内 source 时注意**：`source run_env.sh`（不传参）会继承调用者的位置参数（bash source 语义）——父脚本以 `./deploy.sh --verbose` 运行时，`--verbose` 会被误认为本脚本的选项。请先 `set --` 清空位置参数，或显式传参（如 `source run_env.sh --status`）。
+
+> `run_env.sh` 可以在同一 shell 里重复 `source`：每次都会重新执行（包括 `--status`/`--help`/`--version`），例如按提示 `unset GGML_CUDA_P2P` 关闭 P2P 后，重新 `source run_env.sh` 即可再次启用。
 
 `run_env.sh` 设置的变量详见 [运行时环境变量](#运行时环境变量)。
 
@@ -363,7 +367,7 @@ CURL_CONNECT_TIMEOUT=30 CURL_MAX_TIME=60 bash update.sh
 |------|------|
 | 默认模式 | `layer` 流水线并行（上游默认）：每卡持有一段连续层，跨卡通信最少，prefill 快、批量吞吐高 |
 | `tensor` 模式（实验性） | `--split-mode tensor`：权重与 KV 均按卡切分、每层多次跨卡归约，token 生成延迟最低。约束：必须 `-fa`；KV cache 必须非量化（f32/f16/bf16）；MoE/混合与 Mamba 系架构不支持 |
-| NCCL | 已启用（conda 包 `nccl` 2.30.7，经 RPATH 免激活解析）。仅 `tensor` 模式的跨卡归约使用；`layer` 流水线不经 NCCL |
+| NCCL | 已启用（conda 包 `nccl` 2.32.7.1，经 RPATH 免激活解析；版本以 [envs/llama.cpp/README.md](envs/llama.cpp/README.md) 为准）。仅 `tensor` 模式的跨卡归约使用；`layer` 流水线不经 NCCL |
 | P2P 直传 | 运行前 `source run_env.sh` 设置 `GGML_CUDA_P2P=1`（存在性语义，关闭须 `unset`） |
 
 ### 运行无需激活 conda
@@ -422,7 +426,7 @@ git submodule update --init --recursive
 
 **症状：** `另一个进程正在运行 (PID: NNNN, 命令: build.sh)，请等待其完成`
 
-`build.sh` 和 `update.sh` 使用 `flock` 文件锁防止并发执行。等待其他进程完成后再重试。
+`build.sh` 和 `update.sh` 使用 `flock` 文件锁防止并发执行。等待其他进程完成后再重试。`build.sh` 发现锁被占用时以退出码 3 结束（区别于构建失败的 1）；`update.sh` 遇到该退出码时不会回滚源码。
 
 锁文件位置：`${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/llama_cpp_helper-${UID}.lock`
 
@@ -484,7 +488,7 @@ sudo apt install util-linux  # Debian/Ubuntu
 
 ```bash
 make help       # 显示可用目标（等同于 make）
-make lint       # ShellCheck 静态分析（6 个脚本）
+make lint       # ShellCheck 静态分析（7 个脚本）
 make syntax     # bash -n 语法检查
 make test       # bats-core 测试套件（数量随开发增长，`make help` 显示实时计数）
 make check      # lint + syntax + test 全部

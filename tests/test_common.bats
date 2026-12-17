@@ -6,8 +6,7 @@ load test_helper
 
 setup() {
     _setup_tmpdir
-    # Source common.sh — suppress stderr because common.sh's
-    # anti-direct-execution guard prints to stderr in the bats subshell
+    # source common.sh 时屏蔽 stderr：防直接执行守卫的报错会在 bats 子 shell 里打到 stderr
     _load_common
 }
 
@@ -15,7 +14,7 @@ setup() {
 # 本文件曾逐字复制一份覆盖共享版，helper 侧的修复（如反模式 9 注释）不会
 # 同步进副本，已删除该重复
 
-# --- Logging ---
+# --- 日志 ---
 @test "llama_info outputs [INFO] prefix to stdout" {
     run llama_info "test message"
     [ "$status" -eq 0 ]
@@ -69,7 +68,7 @@ setup() {
     [[ "$output" =~ '=== Phase ===' ]]
 }
 
-# --- Prerequisite Checking ---
+# --- 前置条件检查 ---
 @test "llama_check_commands succeeds when all commands exist" {
     run llama_check_commands bash "bash" cat "coreutils"
     [ "$status" -eq 0 ]
@@ -87,7 +86,7 @@ setup() {
     [[ "$output" =~ orphan_arg ]]
 }
 
-# --- Path Validation ---
+# --- 路径验证 ---
 @test "llama_check_dir returns 0 for existing directory" {
     run llama_check_dir "/" "root"
     [ "$status" -eq 0 ]
@@ -108,7 +107,7 @@ setup() {
     [ "$status" -eq 1 ]
 }
 
-# --- CPU Detection ---
+# --- CPU 检测 ---
 @test "llama_get_cpu_count returns a number >= 1" {
     run llama_get_cpu_count
     [ "$status" -eq 0 ]
@@ -116,7 +115,7 @@ setup() {
     [ "$output" -ge 1 ]
 }
 
-# --- GPU Detection ---
+# --- GPU 检测 ---
 @test "llama_get_gpu_count returns a non-negative integer" {
     run llama_get_gpu_count
     [ "$status" -eq 0 ] || [ "$status" -eq 1 ]
@@ -138,7 +137,7 @@ setup() {
     [ "$output" = "2" ]
 }
 
-# --- File Locking ---
+# --- 文件锁 ---
 @test "llama_acquire_lock succeeds on first call" {
     llama_acquire_lock
     [ "$?" -eq 0 ]
@@ -147,7 +146,7 @@ setup() {
 }
 
 @test "llama_acquire_lock fails when already held by another process" {
-    # Background process must use the same LOCK_FILE from test setup
+    # 后台进程必须使用 setup 里设置的同一个 LOCK_FILE
     # 就绪标记代替固定 sleep：固定等待在高负载机器上是确定性 flake（后台
     # 进程尚未持锁时，主流程的 acquire 会拿到锁、断言假红）。持锁方拿到锁
     # 后写标记文件，主流程轮询标记（5 秒上限）——超时则 loud 失败而非碰运气
@@ -232,18 +231,18 @@ setup() {
 }
 
 @test "_recover_stale_lock recovers a lock held by a dead process" {
-    # Create a lock file with a nonexistent PID
+    # 创建内容为不存在 PID 的锁文件
     echo "99999" > "${LOCK_FILE}"
-    # Call directly (not via run) because LOCK_FD must survive the subshell
+    # 直接调用（不经 run）：LOCK_FD 必须留在当前 shell，不能随子 shell 消失
     _recover_stale_lock "${LOCK_FILE}"
     local _recover_rc=$?
     [ "$_recover_rc" -eq 0 ]
     [ -n "${LOCK_FD:-}" ]
-    # Clean up
+    # 清理
     llama_release_lock
 }
 
-# --- Disk Space ---
+# --- 磁盘空间 ---
 @test "llama_check_disk_space passes for root with default threshold" {
     run llama_check_disk_space "/"
     [ "$status" -eq 0 ]
@@ -254,7 +253,7 @@ setup() {
     [ "$status" -eq 0 ]
 }
 
-# --- Portable stat ---
+# --- 跨平台 stat ---
 @test "llama_file_size returns bytes for existing file" {
     echo -n "hello" > "${TEST_TMPDIR}/testfile"
     run llama_file_size "${TEST_TMPDIR}/testfile"
@@ -267,7 +266,7 @@ setup() {
     [ "$status" -eq 1 ]
 }
 
-# --- Network Context ---
+# --- 网络上下文 ---
 @test "llama_with_network_context wraps successful command" {
     run llama_with_network_context "test desc" true
     [ "$status" -eq 0 ]
@@ -279,7 +278,7 @@ setup() {
     [[ "$output" =~ "test desc" ]]
 }
 
-# --- Trap Management ---
+# --- 信号陷阱管理 ---
 @test "llama_setup_trap registers handler" {
     llama_setup_trap "echo trapped"
     local handler
@@ -296,7 +295,7 @@ setup() {
     [[ "$handler" == "" ]]  # After reset, trap -p SIGINT should output empty
 }
 
-# --- Exit Helpers ---
+# --- 退出辅助 ---
 @test "llama_die outputs error message" {
     run bash -c "
         source '${BATS_TEST_DIRNAME}/../common.sh' 2>/dev/null || true
@@ -321,7 +320,7 @@ setup() {
     [ "$status" -eq 1 ]
 }
 
-# --- Init/Source/Help Helpers ---
+# --- 初始化/source/帮助辅助 ---
 @test "llama_show_help outputs usage with description" {
     run llama_show_help "test.sh" "A test script"
     [ "$status" -eq 0 ]
@@ -336,7 +335,7 @@ setup() {
     [[ "$output" =~ "-h  help" ]]
 }
 
-# --- Version ---
+# --- 版本号 ---
 @test "llama_show_version outputs version string" {
     source "${BATS_TEST_DIRNAME}/../config.sh" 2>/dev/null || true
     run llama_show_version
@@ -516,7 +515,7 @@ setup() {
     [ "$status" -eq 0 ]
 }
 
-# --- Human-Readable Size ---
+# --- 可读文件大小 ---
 @test "llama_human_size: 0 bytes returns 0B" {
     run llama_human_size 0
     [ "$status" -eq 0 ]
@@ -576,19 +575,21 @@ setup() {
     [ "$output" = "2.00GiB" ]
 }
 
-@test "llama_human_size does not leak frac_str to caller scope" {
+@test "llama_human_size does not leak its locals to caller scope" {
+    # 回归：断言的变量名曾停留在实现早已不用的 frac_str 上（现为局部变量 gb/frac），
+    # 去掉实现里的 local 也不会让本用例变红（空转断言）
     run bash -c "
         source '${BATS_TEST_DIRNAME}/../common.sh' 2>/dev/null || true
-        unset frac_str
+        unset gb frac
         llama_human_size 1073741824
-        [[ -z \"\${frac_str+x}\" ]]
+        [[ -z \"\${gb+x}\" && -z \"\${frac+x}\" ]]
         echo ok
     "
     [ "$status" -eq 0 ]
     [[ "$output" =~ ok ]]
 }
 
-# --- Commit SHA Validation ---
+# --- Commit SHA 校验 ---
 @test "llama_is_full_commit_sha: valid 40-char lowercase hex returns 0" {
     run llama_is_full_commit_sha "abcdef1234567890abcdef1234567890abcdef12"
     [ "$status" -eq 0 ]
@@ -614,7 +615,7 @@ setup() {
     [ "$status" -eq 1 ]
 }
 
-# --- Return or Exit ---
+# --- return 或 exit ---
 @test "llama_return_or_exit: returns given exit code in sourced context" {
     run bash -c "source '${BATS_TEST_DIRNAME}/../common.sh' 2>/dev/null; llama_return_or_exit 42; echo \$?"
     [ "$status" -eq 0 ]
@@ -627,7 +628,7 @@ setup() {
     [[ "$output" =~ 0 ]]
 }
 
-# --- Build Health ---
+# --- 构建健康检查 ---
 # llama_check_build_health 的布局常量（BUILD_BIN_DIR/BUILD_STAMP）fail-closed
 # 取自 config.sh（无默认布局回退）——本文件只 source common.sh，须显式设置
 @test "llama_check_build_health returns 1 when build dir does not exist" {
@@ -667,7 +668,7 @@ setup() {
     [ "$status" -eq 1 ]
 }
 
-# --- conda Activation ---
+# --- conda 激活 ---
 @test "llama_activate_conda skips when CONDA_AUTO_ACTIVATE=0" {
     CONDA_AUTO_ACTIVATE=0 run llama_activate_conda
     [ "$status" -eq 0 ]
@@ -745,10 +746,13 @@ setup() {
     local mock_broken="${TEST_TMPDIR}/mock_broken"
     mkdir -p "${mock_broken}/bin"
     _make_stub_exec "${mock_broken}/bin/conda"
-    # Intentionally do NOT create etc/profile.d/conda.sh — simulate broken install
-    # 不走短路路径：显式清除继承自开发机的 base 激活状态
+    # 刻意不创建 etc/profile.d/conda.sh——模拟损坏的安装
+    # 不走短路路径：显式清除继承自开发机的 base 激活状态。
+    # HOME/PATH 钉到夹具：推导结果无效时会继续找候选目录与 PATH 上的 conda，
+    # 不能让开发机的真实安装影响"未找到其他安装"这条分支
     unset CONDA_PREFIX CONDA_DEFAULT_ENV
-    CONDA_EXE="${mock_broken}/bin/conda" CONDA_AUTO_ACTIVATE=1 run llama_activate_conda
+    HOME="${TEST_TMPDIR}" PATH="/usr/bin:/bin" \
+        CONDA_EXE="${mock_broken}/bin/conda" CONDA_AUTO_ACTIVATE=1 run llama_activate_conda
     [ "$status" -eq 0 ]
     [[ "$output" =~ "缺少 shell 初始化脚本" ]]
 }
@@ -767,7 +771,7 @@ setup() {
     [[ "$output" =~ "环境不存在" ]]
 }
 
-# --- Color Save/Restore ---
+# --- 颜色保存/恢复 ---
 @test "llama_save_colors and llama_restore_colors preserve values" {
     RED="test_red"
     GREEN="test_green"
@@ -780,7 +784,7 @@ setup() {
     [ "$RED" = "test_red" ]
     [ "$GREEN" = "test_green" ]
     [ "$CYAN" = "test_cyan" ]
-    # Verify saved temp vars are cleaned up after restore
+    # 验证 restore 后保存用的临时变量已清理
     [ -z "${_LLAMA_SAVED_RED+x}" ] || false
     [ -z "${_LLAMA_SAVED_GREEN+x}" ] || false
 }
@@ -791,25 +795,54 @@ setup() {
     RED="should-disappear"
     GREEN="should-disappear"
     llama_restore_colors
-    # restore sets to empty string (not unset) — save uses ${var-} which
-    # converts unset→empty. This is acceptable: unset never occurs in practice.
+    # restore 恢复为空串而非 unset——save 用 ${var-} 把 unset 转成空串；
+    # 可接受：实际不会出现需要区分二者的场景
     [[ "${RED-__DEFAULT__}" = "" ]]
     [[ "${GREEN-__DEFAULT__}" = "" ]]
 }
 
-@test "llama_get_cpu_count fallback returns positive number with no PATH" {
-    # Mock by clearing PATH — if nproc/sysctl fail, falls back to /proc/cpuinfo or 4
-    run llama_get_cpu_count
+@test "llama_get_cpu_count falls back to 4 when no tool is on PATH" {
+    # 回归：用例名声称"无 PATH"，用例体却从未清 PATH（一直走 nproc 成功路径）——
+    # 回退链没有任何用例触达。PATH 清空后 nproc/sysctl/grep 全部找不到，落到保守默认值 4
+    run bash -c "
+        source '${BATS_TEST_DIRNAME}/../common.sh' 2>/dev/null || true
+        PATH=/nonexistent llama_get_cpu_count
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "4" ]
+}
+
+@test "llama_get_cpu_count falls back to /proc/cpuinfo when only grep is available" {
+    local grep_dir="${TEST_TMPDIR}/grepbin"
+    mkdir -p "$grep_dir"
+    ln -s "$(command -v grep)" "${grep_dir}/grep"
+    run bash -c "
+        source '${BATS_TEST_DIRNAME}/../common.sh' 2>/dev/null || true
+        PATH='${grep_dir}' llama_get_cpu_count
+    "
     [ "$status" -eq 0 ]
     [[ "$output" =~ ^[0-9]+$ ]]
     [ "$output" -ge 1 ]
 }
 
+@test "llama_get_cpu_count ignores OMP_NUM_THREADS / OMP_THREAD_LIMIT" {
+    # 回归：GNU nproc 把这两个变量当作可用核数——导出过它们的 shell（OpenBLAS/
+    # 数值计算环境常见）里 build.sh 的 -j 被静默压到该值
+    local expected
+    expected=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)
+    run env OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1 bash -c "
+        source '${BATS_TEST_DIRNAME}/../common.sh' 2>/dev/null || true
+        llama_get_cpu_count
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "$expected" ]
+}
+
 @test "log functions produce no ANSI codes when output is not a terminal" {
-    # Under bats, `run` pipes stdout → [[ -t 1 ]] is false → colors are empty strings
+    # bats 的 `run` 把 stdout 接到管道 → [[ -t 1 ]] 为假 → 颜色变量为空串
     run llama_info "test_color_output"
     [ "$status" -eq 0 ]
-    # $'\033' is the ESC character (ANSI escape start)
+    # $'\033' 是 ESC 字符（ANSI 转义序列的起始）
     [[ "$output" != *$'\033'* ]]
 }
 
@@ -908,14 +941,14 @@ EOF
     [ "$(cat "$target")" = "precious" ]
 }
 
-# --- conda Activation Resilience (set -eu) ---
+# --- conda 激活对 set -eu 的容忍 ---
 @test "llama_activate_conda survives set -u when conda script references unset variable" {
     local mock_setu="${TEST_TMPDIR}/mock_setu"
     mkdir -p "${mock_setu}/etc/profile.d"
     mkdir -p "${mock_setu}/bin"
     _make_stub_exec "${mock_setu}/bin/conda"
-    # Simulate conda activation script that references an unset variable
-    # (like ~cuda-nvcc_activate.sh does with NVCC_PREPEND_FLAGS)
+    # 模拟引用未设置变量的 conda 激活脚本
+    # （如 ~cuda-nvcc_activate.sh 对 NVCC_PREPEND_FLAGS 的做法）
     cat > "${mock_setu}/etc/profile.d/conda.sh" <<'CONDAEOF'
 conda() {
     if [[ "$1" == "activate" ]]; then
@@ -975,8 +1008,8 @@ CONDAEOF
         unset CONDA_PREFIX CONDA_DEFAULT_ENV
         source '${BATS_TEST_DIRNAME}/../common.sh' 2>/dev/null || true
         llama_activate_conda
-        # After llama_activate_conda returns, set -u should be active again
-        # Verify by referencing an unset variable — should fail
+        # llama_activate_conda 返回后 set -u 应重新生效
+        # 以引用未设置变量验证——应当失败
         : \${_LLAMA_TEST_UNSET_VAR_XYZ}
     "
     # set -u 下引用未绑定变量会以非零退出（具体退出码 127/1 取决于 errexit
@@ -988,7 +1021,7 @@ CONDAEOF
     [[ "$output" == *"未绑定的变量"* || "$output" == *"unbound variable"* ]]
 }
 
-# --- Hardware Info ---
+# --- 硬件信息 ---
 @test "_llama_join joins multiple elements with separator" {
     run _llama_join ", " a b c
     [ "$status" -eq 0 ]
@@ -1183,4 +1216,72 @@ Core(s) per socket:     8"
     [[ "$output" == *"未检测到 NVIDIA GPU"* ]]
     [[ "$output" != *"GPU（1 块）"* ]]
     [[ "$output" != *"sm_"* ]]
+}
+
+# --- 颜色重载（llama_load_colors）与长时子进程辅助 ---
+@test "llama_load_colors does not overwrite a pending save on repeated calls" {
+    # 保存槽待恢复时不覆盖：连续两次调用不得把第一轮定义的颜色误存为"调用者原值"。
+    # 先恢复到干净状态——本测试 shell 在 source common.sh 时已留下一个待恢复的保存槽
+    llama_restore_colors
+    RED="user_red"
+    llama_load_colors
+    llama_load_colors
+    llama_restore_colors
+    [ "$RED" = "user_red" ]
+    [ -z "${_LLAMA_SAVED_RED+x}" ]
+}
+
+@test "llama_load_colors saves the caller's current values again after a restore" {
+    unset RED
+    llama_load_colors
+    llama_restore_colors
+    # 第二次加载：保存槽已清空，须重新保存当前（已恢复的）值
+    RED="user_red2"
+    llama_load_colors
+    llama_restore_colors
+    [ "$RED" = "user_red2" ]
+}
+
+@test "llama_setup_trap / llama_cleanup_trap cover SIGHUP" {
+    # 终端关闭/SSH 断线投递 SIGHUP：须与 SIGINT/SIGTERM 同列注册与重置
+    llama_setup_trap "echo trapped"
+    local handler
+    handler=$(trap -p SIGHUP 2>&1 || true)
+    [[ "$handler" == *"echo trapped"* ]]
+    llama_cleanup_trap
+    handler=$(trap -p SIGHUP 2>&1 || true)
+    [[ "$handler" == "" ]]
+}
+
+@test "_llama_spawn_long / _llama_stop_child start and stop a child process group" {
+    local pid=""
+    _llama_spawn_long pid sleep 30
+    [[ "$pid" =~ ^[0-9]+$ ]]
+    kill -0 "$pid"
+    _llama_stop_child "$pid" 143
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null
+        false
+    fi
+}
+
+@test "_llama_spawn_long rejects reserved out-param names" {
+    run _llama_spawn_long _sl_x true
+    [ "$status" -eq 2 ]
+}
+
+@test "llama_activate_conda falls back to the real install when CONDA_EXE is a wrapper script" {
+    # 回归：CONDA_EXE 指向包装脚本（pip 安装的 conda、手写 wrapper）时，由其所在
+    # 目录推导的"安装根"里没有 conda.sh——此前直接采信并软跳过（只警告"缺少 shell
+    # 初始化脚本"），真实安装里的环境不被激活（已实证）
+    local mock_home="${TEST_TMPDIR}/wrapper_home"
+    local shim_dir="${TEST_TMPDIR}/wrapper_bin"
+    _make_mock_conda "${mock_home}/miniconda3"
+    mkdir -p "$shim_dir"
+    _make_stub_exec "${shim_dir}/conda"   # 普通可执行脚本，不是指向安装目录的符号链接
+    unset CONDA_PREFIX CONDA_DEFAULT_ENV
+    HOME="$mock_home" CONDA_EXE="${shim_dir}/conda" CONDA_ENV_NAME=llama.cpp CONDA_AUTO_ACTIVATE=1 \
+        run llama_activate_conda
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "已激活 conda 环境: llama.cpp" ]]
 }

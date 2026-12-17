@@ -22,7 +22,9 @@ _LLAMA_CONFIG_SOURCED=1
 # 默认源码目录为本项目同级的 llama.cpp：从 config.sh 自身位置派生并规范化
 # 为绝对路径（不写死机器绝对路径，也不依赖调用者 cwd）；可经环境变量
 # LLAMA_CPP_SRC 覆盖。
-_llama_config_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+# readlink -f 先解析符号链接：经符号链接 source 本文件时 BASH_SOURCE[0] 是链接所在
+# 目录，派生出的默认 LLAMA_CPP_SRC / UI 缓存目录会跟着指到别处
+_llama_config_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" >/dev/null && pwd)"
 _llama_parent_dir="$(cd "${_llama_config_dir}/.." >/dev/null && pwd)"
 LLAMA_CPP_SRC="${LLAMA_CPP_SRC:-${_llama_parent_dir}/llama.cpp}"
 
@@ -66,11 +68,18 @@ readonly MIN_FREE_DISK_GB
 LLAMA_HOST_TOOLCHAIN_BIN="${LLAMA_HOST_TOOLCHAIN_BIN:-/usr/bin}"
 LOCK_FILE="${LOCK_FILE:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/llama_cpp_helper-${UID}.lock}"
 readonly LOCK_FILE
+# build.sh 取锁失败（另一进程正在构建）的专属退出码：update.sh 据此把"锁被占用"
+# 与真实构建失败区分开——后者才回滚源码。锁在 update.sh 释放与子进程 build.sh 取锁
+# 之间交接，交接窗口内抢到锁的进程正在同一棵（已切换到目标版本的）源码树上工作，
+# 此时的回滚会把它脚下的源码切走（曾与构建失败同用退出码 1，无法区分）
+readonly LLAMA_EXIT_LOCK_BUSY=3
 
 # --- 构建配置（可通过环境变量覆盖） ---------------------------
 CMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 CMAKE_CUDA_ARCHITECTURES="${CMAKE_CUDA_ARCHITECTURES:-75}"
-CMAKE_CUDA_FLAGS="${CMAKE_CUDA_FLAGS:---threads=0}" # NVCC 并行编译线程数（0=自动检测所有核心）
+# 本旋钮用 ${VAR-default} 而非 ${VAR:-default}：空值是有意义的覆盖（"不附加任何
+# nvcc 标志"），:- 会把显式置空静默换回默认值；其余旋钮（ON/OFF、版本号）空值无意义，仍用 :-
+CMAKE_CUDA_FLAGS="${CMAKE_CUDA_FLAGS---threads=0}" # NVCC 并行编译线程数（0=自动检测所有核心）
 GGML_CUDA="${GGML_CUDA:-ON}"
 # 注：GGML_CUDA_PEER_MAX_BATCH_SIZE 已移除——llama.cpp v0.3.0 的 CUDA 后端
 # 不再消费该选项（上游 #24216/#19378 重构中移除，仅 SYCL 侧还有同名），

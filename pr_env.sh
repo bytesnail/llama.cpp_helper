@@ -21,7 +21,10 @@ fi
 _LLAMA_PR_ENV_SOURCED=1
 
 # source common.sh 需要 SCRIPT_DIR，故此处内联初始化
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+# readlink -f 先解析符号链接：经符号链接调用（如 ~/.local/bin 里的包装链接、dotfiles
+# 管理器做的链接）时，BASH_SOURCE[0] 是链接所在目录而非本项目目录，会找不到同目录的
+# common.sh/config.sh（已实证）；非 GNU readlink（不支持 -f）时回退原始路径
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" >/dev/null && pwd)"
 readonly SCRIPT_DIR
 source "${SCRIPT_DIR}/common.sh"
 # shellcheck source=/dev/null
@@ -259,9 +262,18 @@ _run_build() {
     llama_detail "锁:   ${lock_file}"
 
     # 流式输出：不捕获 build.sh 输出（长时编译需要可见进度）
+    # 注入必须经 env 而非命令前缀赋值：config.sh 把 LOCK_FILE 声明为 readonly，
+    # bash 拒绝对 readonly 变量做前缀赋值（报 "readonly variable"；本脚本的
+    # set -e 下直接以退出码 1 中止，build.sh 根本不会启动——此前三个子命令全都
+    # 无法构建，已实证）。env 的 NAME=VALUE 只是普通参数，不受 readonly 限制
+    # BUILD_BIN_DIR/BUILD_STAMP 一并注入：config.sh 以 ${VAR:-默认} 接受环境覆盖，
+    # 用户为自定义主环境布局 export 过它们时，只注入 BUILD_DIR 会让 PR 构建继承
+    # 主环境的路径——验证的是主环境二进制、stamp 写进主环境（已实证）
     local build_rc=0
-    LLAMA_CPP_SRC="$pr_src" \
+    env LLAMA_CPP_SRC="$pr_src" \
         BUILD_DIR="${pr_src}/build" \
+        BUILD_BIN_DIR="${pr_src}/build/bin" \
+        BUILD_STAMP="${pr_src}/build/.build-stamp" \
         LOCK_FILE="$lock_file" \
         bash "${SCRIPT_DIR}/build.sh" ${build_args[@]+"${build_args[@]}"} || build_rc=$?
     if [[ "$build_rc" -ne 0 ]]; then
@@ -311,25 +323,42 @@ _cmd_create() {
         return 1
     fi
 
-    # 克隆成功后的 git 阶段失败：目录保留（源码树完整，可直接续建），
-    # 指引续建/重来两条路——否则 re-run create 会因目录非空被拒且无出路
-    if ! _fetch_pr_head; then
-        _create_resume_hint
-        return 1
-    fi
-    local sha
-    sha=$(_resolve_pr_sha) || {
-        llama_err "无法解析 PR head commit"
-        _create_resume_hint
-        return 1
-    }
-    llama_info "检出 PR head: ${sha}"
-    if ! _checkout_pr_sha "$sha"; then
+    # 克隆成功后的 git 阶段与 update 同理持 PR 锁（并发的 update/build 可能已在操作
+    # 同一目录）；失败时目录保留（源码树完整，可直接续建），指引续建/重来两条路——
+    # 否则 re-run create 会因目录非空被拒且无出路
+    local git_rc=0
+    _create_checkout_pr_head || git_rc=$?
+    llama_release_lock
+    if [[ "$git_rc" -ne 0 ]]; then
         _create_resume_hint
         return 1
     fi
 
-    _run_build 0 || return $?
+    _run_build 0
+}
+
+# Usage: _acquire_pr_lock
+# 取 PR 独立锁（与注入给 build.sh 的是同一个文件）。持锁阶段结束后调用方必须
+# llama_release_lock——build.sh 子进程取的是同一把锁，不释放则其取锁必然失败
+_acquire_pr_lock() {
+    llama_acquire_lock "$(_pr_lock_file "$pr_number")"
+}
+
+# Usage: _create_checkout_pr_head
+# create 克隆成功后的 git 阶段（持 PR 锁）：fetch PR head 并检出。
+# 返回 0 成功、1 失败；调用方负责 llama_release_lock。
+_create_checkout_pr_head() {
+    _acquire_pr_lock || return 1
+    if ! _fetch_pr_head; then
+        return 1
+    fi
+    local sha
+    if ! sha=$(_resolve_pr_sha); then
+        llama_err "无法解析 PR head commit"
+        return 1
+    fi
+    llama_info "检出 PR head: ${sha}"
+    _checkout_pr_sha "$sha" || return 1
     return 0
 }
 
@@ -341,20 +370,45 @@ _create_resume_hint() {
     llama_detail "续建: bash $(basename "$0") update ${pr_number}；或删除该目录后重新 create"
 }
 
-# Usage: _cmd_update
-_cmd_update() {
-    _require_repo || return $?
-    _require_clean_worktree || return $?
+# Usage: _detach_if_on_pr_branch
+# 当前 HEAD 就在脚本自建的 pr-<N> 分支上时（用户为调试切上去过），先脱离到同一
+# commit 的 detached HEAD：git 拒绝 fetch 更新"已检出的分支"（refusing to fetch
+# into branch ... checked out），其报错会被 _fetch_pr_head 那条与网络/PR 号相关的
+# 提示误导。调用前提是工作区已确认干净，detached HEAD 本就是本脚本的稳态。
+_detach_if_on_pr_branch() {
+    local branch head_ref sha
+    branch=$(_pr_branch "$pr_number")
+    head_ref=$(git -C "$pr_src" symbolic-ref --quiet HEAD 2>/dev/null || true)
+    if [[ "$head_ref" == "refs/heads/${branch}" ]]; then
+        llama_info "当前在分支 ${branch} 上（fetch 不能更新已检出分支），先脱离为 detached HEAD"
+        sha=$(git -C "$pr_src" rev-parse HEAD) || return 1
+        _checkout_pr_sha "$sha" || return 1
+    fi
+    return 0
+}
 
-    local old_sha
+# Usage: _update_pr_worktree
+# update 的 git 阶段：取 PR 锁 → fetch PR head → 有变化时检出新 head。
+# 持锁范围必须覆盖 fetch 与 checkout：此前二者在锁外执行，同一 PR 的另一次
+# update 可以在 build.sh 持锁编译期间切换共享的源码树——运行中的 ninja 不会察觉
+# 源码被换，产出混合版本的二进制并盖上新 head 的 stamp（已实证）。
+# 返回：0 = head 已切换（需要构建）；2 = head 未变化；1 = 失败。
+# 调用方负责在返回后 llama_release_lock（build.sh 子进程自行取同一把锁）。
+_update_pr_worktree() {
+    # 只读预检查在取锁前做：拒绝路径不产生锁文件副作用
+    _require_repo || return 1
+    _require_clean_worktree || return 1
+    _acquire_pr_lock || return 1
+    _detach_if_on_pr_branch || return 1
+
+    local old_sha new_sha
     old_sha=$(git -C "$pr_src" rev-parse HEAD 2>/dev/null || true)
     if [[ -z "$old_sha" ]]; then
         llama_err "无法读取当前 HEAD: ${pr_src}"
         return 1
     fi
 
-    _fetch_pr_head || return $?
-    local new_sha
+    _fetch_pr_head || return 1
     new_sha=$(_resolve_pr_sha) || {
         llama_err "无法解析 PR head commit"
         return 1
@@ -363,13 +417,26 @@ _cmd_update() {
     if [[ "$new_sha" == "$old_sha" ]]; then
         llama_ok "已是最新 PR head: ${new_sha:0:12}"
         llama_detail "如需强制重建，请执行: bash $(basename "$0") build ${pr_number}"
-        return 0
+        return 2
     fi
 
     llama_info "PR head 更新: ${old_sha:0:12} → ${new_sha:0:12}"
-    _checkout_pr_sha "$new_sha" || return $?
-    _run_build 1 || return $?
+    _checkout_pr_sha "$new_sha" || return 1
     return 0
+}
+
+# Usage: _cmd_update
+_cmd_update() {
+    local phase_rc=0
+    _update_pr_worktree || phase_rc=$?
+    # git 阶段结束（无论成败）释放 PR 锁：后续 _run_build 由 build.sh 子进程取同一把锁
+    llama_release_lock
+    case "$phase_rc" in
+        0) ;;
+        2) return 0 ;;
+        *) return 1 ;;
+    esac
+    _run_build 1
 }
 
 # Usage: _cmd_build

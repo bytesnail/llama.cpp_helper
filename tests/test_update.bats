@@ -34,23 +34,24 @@ load test_helper
 @test "update.sh warns about extra arguments" {
     run bash "${BATS_TEST_DIRNAME}/../update.sh" b3631 extra_arg
     [[ "$output" =~ "忽略额外参数" ]]
-    # Script exits with non-zero after _check_local_repo failure,
-    # but the extra argument warning fires before that — sufficient for test coverage
+    # _check_local_repo 失败后脚本以非零退出，但“忽略额外参数”的警告在那之前就已
+    # 输出——足以覆盖该路径
     [ "$status" -ne 0 ]
 }
 
 @test "update.sh reports version switch failure on non-existent target" {
     # test_helper 已在 LLAMA_CPP_SRC 建好最小 git 仓库（含 identity 与初始 commit）
     local fake_repo="${TEST_TMPDIR}/llama.cpp"
-    git -C "${fake_repo}" remote add origin "file:///tmp/nonexistent-git-repo-$$"
+    # origin 必须是存在的 bare 仓：此前指向不存在的 file:// 路径，update.sh 在
+    # _update_source 的 fetch 就失败退出，从未走到目标解析——下面断言的消息子串
+    # 一个都不会出现，用例仅靠 `|| "$status" -ne 0` 通过（假绿）
+    git init -q --bare "${TEST_TMPDIR}/origin.git"
+    git -C "${fake_repo}" remote add origin "${TEST_TMPDIR}/origin.git"
 
-    # Sync origin URL to match REPO_URL check (remote mismatch only warns, doesn't fail)
-
-    # Use a non-existent tag so git checkout fails inside _update_source
-    LLAMA_CPP_SRC="${fake_repo}" run timeout 10 bash "${BATS_TEST_DIRNAME}/../update.sh" nonexistent_tag_xyz 2>&1 || true
-    # The script should report failure (non-zero exit) or a version error message
-    # git fetch will quickly fail with the fake file:// remote
-    [[ "$output" =~ "版本切换失败" || "$output" =~ "本地找不到目标版本" || "$output" =~ "拉取失败" || "$status" -ne 0 ]]
+    # 指定远端不存在的标签：fetch 成功，目标解析失败后 die
+    LLAMA_CPP_SRC="${fake_repo}" run timeout 20 bash "${BATS_TEST_DIRNAME}/../update.sh" nonexistent_tag_xyz 2>&1
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "本地找不到目标版本: nonexistent_tag_xyz" ]]
 }
 
 @test "_session_capture_current sets current_branch after sourcing" {
@@ -58,7 +59,7 @@ load test_helper
     local fake_repo="${TEST_TMPDIR}/llama.cpp"
     git -C "${fake_repo}" checkout -q -b test-branch
 
-    # Source update.sh in test-only mode to load _session_capture_current
+    # 以测试提取模式 source update.sh，加载 _session_capture_current
     _load_update
     LLAMA_CPP_SRC="${fake_repo}"
     _session_capture_current
@@ -79,18 +80,18 @@ load test_helper
 @test "_cleanup_stale_submodules handles no stale entries cleanly" {
     _load_update
 
-    # Create a minimal git repo with a .gitmodules file (no stale entries)
+    # 创建带 .gitmodules 的最小 git 仓库（无残留条目）
     local fake_repo="${TEST_TMPDIR}/clean_repo"
     mkdir -p "$fake_repo"
     _init_git_repo "$fake_repo"
-    # Create a valid submodule entry to make find not prune everything
+    # 创建一个合法的子模块条目，使 find 不会把全部路径剪枝
     mkdir -p "${fake_repo}/sub"
-    touch "${fake_repo}/sub/.git"  # regular file, not gitdir ref — won't match grep
+    touch "${fake_repo}/sub/.git"  # 普通文件而非 gitdir 指针——不会被 sed 匹配
     git -C "$fake_repo" add sub/.git 2>/dev/null || true
 
     LLAMA_CPP_SRC="$fake_repo" run _cleanup_stale_submodules
     [ "$status" -eq 0 ]
-    # No stale entries means no cleanup output message
+    # 无残留条目时不应出现清理输出
     [[ "$output" != *"清理旧子模块"* ]]
 }
 
@@ -102,11 +103,14 @@ load test_helper
     mkdir -p "$fake_repo"
     _init_git_repo "$fake_repo"
 
-    # Create a stale .git file (gitdir ref pattern) in a subdirectory
+    # 在子目录创建残留的 .git 文件（gitdir 指针形态）
+    # gitdir 相对路径以该 .git 文件所在目录为基准（一层 .. 即仓库根）——与 git 实际
+    # 写入的形态一致；此前夹具写了三级 ..，词法上落在仓库之外，只有"纯模式匹配"
+    # 的旧实现才会把它当作残留
     mkdir -p "${fake_repo}/old_sub"
-    echo 'gitdir: ../../../.git/modules/old_sub' > "${fake_repo}/old_sub/.git"
+    echo 'gitdir: ../.git/modules/old_sub' > "${fake_repo}/old_sub/.git"
 
-    # Also create corresponding .git/modules/ entry
+    # 同时创建对应的 .git/modules/ 条目
     mkdir -p "${fake_repo}/.git/modules/old_sub"
     touch "${fake_repo}/.git/modules/old_sub/config"
 
@@ -114,7 +118,7 @@ load test_helper
 
     LLAMA_CPP_SRC="$fake_repo" run _cleanup_stale_submodules
     [ "$status" -eq 0 ]
-    # Verify stale module was cleaned up
+    # 验证残留子模块已被清理
     [[ "$output" =~ "清理旧子模块" ]]
     [[ ! -d "${fake_repo}/old_sub" ]]
     [[ ! -d "${fake_repo}/.git/modules/old_sub" ]]
@@ -402,7 +406,7 @@ MOCK_GIT_EOF
     local fake_repo="${TEST_TMPDIR}/detached_repo"
     mkdir -p "$fake_repo"
     _init_git_repo "$fake_repo"
-    # Checkout a detached HEAD
+    # 检出 detached HEAD
     local commit_sha
     commit_sha=$(git -C "$fake_repo" rev-parse HEAD)
     git -C "$fake_repo" checkout -q "$commit_sha" 2>/dev/null
@@ -443,16 +447,15 @@ MOCK_GIT_EOF
     [ "$status" -eq 0 ]
     [[ "$output" =~ "已回滚到" ]]
 
-    # Verify HEAD was restored to first commit
+    # 验证 HEAD 已恢复到首个 commit
     local restored_head
     restored_head=$(git -C "$fake_repo" rev-parse HEAD)
     [ "$restored_head" = "$first_commit" ]
 }
 
-# --- No-argument behavior ---
+# --- 无参数行为 ---
 @test "update.sh without args shows error when repo missing (not just banner)" {
-    # This test verifies that the script doesn't silently exit after the banner
-    # (regression test for set -u crash in conda activation)
+    # 验证脚本不会在横幅之后静默退出（conda 激活触发 set -u 崩溃的回归测试）
     # mock 网络层（gh/curl 必失败），避免真实访问 GitHub API：
     # 在线时消耗 API 限额，离线时按 CURL_MAX_TIME 阻塞最长 30 秒
     local mock_dir="${TEST_TMPDIR}/net_mock"
@@ -460,12 +463,12 @@ MOCK_GIT_EOF
     _make_stub_exec "${mock_dir}/gh" "exit 1"
     _make_stub_exec "${mock_dir}/curl" "exit 1"
     PATH="${mock_dir}:$PATH" run bash "${BATS_TEST_DIRNAME}/../update.sh"
-    # Should exit non-zero
+    # 应以非零退出
     [ "$status" -ne 0 ]
-    # Should show the banner
+    # 应显示横幅
     [[ "$output" =~ "llama.cpp 一键更新脚本" ]]
-    # Should show more than just the banner (error messages or progress)
-    # If the bug were present, only the banner would appear before silent exit
+    # 横幅之后应有更多输出（错误消息或进度）
+    # 若缺陷仍在，横幅之后会静默退出、别无输出
     [[ "$output" =~ "检查前置条件" || "$output" =~ "不存在" || "$output" =~ "ERROR" || "$output" =~ "失败" ]]
 }
 
@@ -1231,4 +1234,439 @@ MOCK_EOF
     git -C "$LLAMA_CPP_SRC" remote set-url origin "git@github.com:someone-else/llama.cpp.git"
     run _check_local_repo
     [[ "$output" =~ "远程 origin 与预期不一致" ]]
+}
+
+# --- 凭据脱敏与带 userinfo 的 origin 归一化 ---
+
+@test "_remote_repo_slug strips userinfo so a credentialed origin is the same repo" {
+    # 回归：user:token@ 里的冒号曾被当作 scp 形态的分隔符改写，同一仓库的
+    # 带凭据形态永远不相等，每次更新都误报 fork
+    _load_update
+    local expected
+    expected=$(_remote_repo_slug "https://github.com/ggml-org/llama.cpp")
+    [ "$(_remote_repo_slug "https://user:token@github.com/ggml-org/llama.cpp.git")" = "$expected" ]
+    [ "$(_remote_repo_slug "https://x-access-token:token@github.com/ggml-org/llama.cpp")" = "$expected" ]
+    # 路径里的 @ 不是 userinfo，不受影响
+    [ "$(_remote_repo_slug "https://github.com/ggml-org/llama.cpp@odd")" = "github.com/ggml-org/llama.cpp@odd" ]
+}
+
+@test "_redact_url removes userinfo before printing" {
+    _load_update
+    [ "$(_redact_url "https://user:token@github.com/o/r.git")" = "https://github.com/o/r.git" ]
+    [ "$(_redact_url "https://x-access-token:token@github.com/o/r")" = "https://github.com/o/r" ]
+    # 无 userinfo 的 URL 原样返回
+    [ "$(_redact_url "https://github.com/ggml-org/llama.cpp")" = "https://github.com/ggml-org/llama.cpp" ]
+    # scp 形态（无 scheme://）原样返回
+    [ "$(_redact_url "git@github.com:ggml-org/llama.cpp.git")" = "git@github.com:ggml-org/llama.cpp.git" ]
+}
+
+@test "_check_local_repo never prints credentials embedded in the origin URL" {
+    # 回归：`git remote get-url origin` 原样返回内嵌凭据，此前被直接回显到 stdout
+    # （进而落入重定向的日志）。dummy-secret 只是字面量，不是真实凭据
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/llama.cpp"
+    local secret='dummy-secret-123'
+    git -C "$fake_repo" remote add origin "https://user:${secret}@github.com/example/repo.git"
+    LLAMA_CPP_SRC="$fake_repo" run _check_local_repo
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"${secret}"* ]]
+    [[ "$output" == *"当前: https://github.com/example/repo.git"* ]]
+}
+
+# --- 子模块残留清理的归属判断 ---
+
+@test "_cleanup_stale_submodules spares submodules of an untracked nested repo" {
+    # 回归：gitdir 模式 */.git/modules/* 对任何仓库的子模块都成立——用户克隆进源码树
+    # 的另一个项目（未跟踪目录）里已初始化的子模块同样写着 gitdir: ../.git/modules/x，
+    # 仅凭模式会把它的子模块工作树（含本地修改）当作残留 rm -rf。指针必须落在本仓库
+    # 自己的 .git/modules/ 之内才删除
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/host_repo"
+    local outer="${TEST_TMPDIR}/outer"
+    local lib="${TEST_TMPDIR}/outer_lib"
+    mkdir -p "$fake_repo" "$outer" "$lib"
+    _init_git_repo "$fake_repo"
+    _init_git_repo "$outer"
+    _init_git_repo "$lib"
+    echo tracked > "$lib/tracked.txt"
+    git -C "$lib" add tracked.txt
+    git -C "$lib" commit -q -m tracked
+    git -C "$outer" -c protocol.file.allow=always submodule add -q "$lib" lib
+    git -C "$outer" commit -q -m add-lib
+
+    # 未跟踪的嵌套仓库：外层项目连同其子模块一起克隆进源码树
+    git -c protocol.file.allow=always clone -q --recurse-submodules "file://$outer" "${fake_repo}/extra"
+    [[ -f "${fake_repo}/extra/lib/.git" ]]
+    grep -q 'gitdir: .*\.git/modules/lib' "${fake_repo}/extra/lib/.git"
+    echo "local work" > "${fake_repo}/extra/lib/local.txt"
+    [[ -z "$(git -C "$fake_repo" ls-files extra)" ]]  # 前置：extra 未被跟踪
+
+    LLAMA_CPP_SRC="$fake_repo" run _cleanup_stale_submodules
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"清理旧子模块"* ]]
+    [[ -f "${fake_repo}/extra/lib/tracked.txt" ]]
+    [[ -f "${fake_repo}/extra/lib/local.txt" ]]
+}
+
+@test "_cleanup_stale_submodules removes a stale submodule with an absolute gitdir pointer" {
+    # 回归：归属判断曾对绝对指针也无条件拼接仓库路径，被误判为仓库之外而永不清理
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/stale_abs_repo"
+    mkdir -p "$fake_repo"
+    _init_git_repo "$fake_repo"
+    mkdir -p "${fake_repo}/old_sub" "${fake_repo}/.git/modules/old_sub"
+    echo "gitdir: ${fake_repo}/.git/modules/old_sub" > "${fake_repo}/old_sub/.git"
+    touch "${fake_repo}/.git/modules/old_sub/config"
+    LLAMA_CPP_SRC="$fake_repo" run _cleanup_stale_submodules
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "清理旧子模块" ]]
+    [[ ! -d "${fake_repo}/old_sub" ]]
+    [[ ! -d "${fake_repo}/.git/modules/old_sub" ]]
+}
+
+@test "_cleanup_stale_submodules spares an absolute gitdir pointer into another repository" {
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/host_abs_repo"
+    mkdir -p "$fake_repo" "${TEST_TMPDIR}/other/.git/modules/x"
+    _init_git_repo "$fake_repo"
+    mkdir -p "${fake_repo}/extra"
+    echo "gitdir: ${TEST_TMPDIR}/other/.git/modules/x" > "${fake_repo}/extra/.git"
+    echo "user data" > "${fake_repo}/extra/notes.txt"
+    LLAMA_CPP_SRC="$fake_repo" run _cleanup_stale_submodules
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"清理旧子模块"* ]]
+    [[ -f "${fake_repo}/extra/notes.txt" ]]
+}
+
+@test "_path_abs_lexical folds dot segments without requiring existence" {
+    _load_update
+    [ "$(_path_abs_lexical "/a/b/../c/./d")" = "/a/c/d" ]
+    [ "$(_path_abs_lexical "/a/../../x")" = "/x" ]
+    [ "$(_path_abs_lexical "/")" = "/" ]
+    local rel_out
+    rel_out=$(cd "${TEST_TMPDIR}" && _path_abs_lexical "sub/../../sib")
+    [ "$rel_out" = "$(dirname "${TEST_TMPDIR}")/sib" ]
+}
+
+# --- _resolve_target：分支形 target_commitish ---
+
+@test "_resolve_target: branch-shaped target_commitish never short-circuits as already latest" {
+    # 回归：release 查询的 target_commitish 若是分支名（≥7 字符），旧实现用本地
+    # （fetch 之前的）同名分支引用与 HEAD 比较——相等即误报"本地已是最新"并跳过更新
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/llama.cpp"
+    git -C "$fake_repo" checkout -q -b develop
+    _session_capture_current
+    _fetch_latest_release() { printf 'b9000\tdevelop\t2026-01-01T00:00:00Z\thttps://example.invalid/x\n'; }
+    llama_check_build_health() { return 0; }
+    _resolve_target '' 0 > "${TEST_TMPDIR}/out.txt"
+    [ "$need_source_update" -eq 1 ]
+    [ "$skip_update" -eq 0 ]
+    [[ "$output" != *"本地已是最新 commit"* ]]
+}
+
+# --- _build_with_rollback：锁被占用不等于构建失败 ---
+
+@test "_build_with_rollback: lock-busy exit code from build.sh does not roll back" {
+    # 回归：build.sh 取锁失败曾与真实构建失败同用退出码 1——update.sh 等锁 300 秒
+    # 超时后无锁回滚，把源码树从持锁进程脚下切走。专属退出码须直接退出、不回滚
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/llama.cpp"
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    mkdir -p "$mock_dir"
+    _make_stub_exec "${mock_dir}/bash" 'echo "STUB-BUILD lock-busy"; exit 3'
+    run env PATH="${mock_dir}:$PATH" LLAMA_CPP_SRC="$fake_repo" LOCK_FILE="${TEST_TMPDIR}/test.lock" \
+        /bin/bash -c '
+            _LLAMA_SOURCE_ONLY=1 source "$1"
+            need_source_update=1; current_commit=abc1234; release_tag=b9000
+            _rollback() { echo "ROLLBACK-CALLED"; }
+            _ensure_lock_for_rollback() { echo "ENSURE-LOCK-CALLED"; }
+            _print_recovery_steps() { echo "RECOVERY-CALLED"; }
+            _build_with_rollback
+        ' _ "${BATS_TEST_DIRNAME}/../update.sh"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"STUB-BUILD lock-busy"* ]]
+    [[ "$output" == *"另一进程正在构建"* ]]
+    [[ "$output" != *"ROLLBACK-CALLED"* ]]
+    [[ "$output" != *"ENSURE-LOCK-CALLED"* ]]
+}
+
+@test "_build_with_rollback: pure rebuild lock-busy reports without rollback semantics" {
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/llama.cpp"
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    mkdir -p "$mock_dir"
+    _make_stub_exec "${mock_dir}/bash" 'exit 3'
+    run env PATH="${mock_dir}:$PATH" LLAMA_CPP_SRC="$fake_repo" LOCK_FILE="${TEST_TMPDIR}/test.lock" \
+        /bin/bash -c '
+            _LLAMA_SOURCE_ONLY=1 source "$1"
+            need_source_update=0
+            _rollback() { echo "ROLLBACK-CALLED"; }
+            _build_with_rollback
+        ' _ "${BATS_TEST_DIRNAME}/../update.sh"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"文件锁被占用"* ]]
+    [[ "$output" != *"ROLLBACK-CALLED"* ]]
+}
+
+@test "_build_with_rollback: real build failure still rolls back" {
+    # 对照：退出码 1 仍是普通构建失败 → 回滚 → 回滚后重建
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/llama.cpp"
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    mkdir -p "$mock_dir"
+    # 桩 build.sh：首次调用失败（触发回滚），回滚后的重建成功
+    _make_stub_exec "${mock_dir}/bash" \
+        "if [[ -f '${TEST_TMPDIR}/rebuilt' ]]; then echo STUB-BUILD ok; exit 0; fi; touch '${TEST_TMPDIR}/rebuilt'; echo STUB-BUILD fail; exit 1"
+    run env PATH="${mock_dir}:$PATH" LLAMA_CPP_SRC="$fake_repo" LOCK_FILE="${TEST_TMPDIR}/test.lock" \
+        /bin/bash -c '
+            _LLAMA_SOURCE_ONLY=1 source "$1"
+            need_source_update=1; current_commit=abc1234; release_tag=b9000
+            _rollback() { echo "ROLLBACK-CALLED"; return 0; }
+            _ensure_lock_for_rollback() { return 0; }
+            _print_success_summary() { echo "SUMMARY-CALLED"; }
+            _build_with_rollback
+        ' _ "${BATS_TEST_DIRNAME}/../update.sh"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"ROLLBACK-CALLED"* ]]
+    [[ "$output" == *"SUMMARY-CALLED"* ]]
+}
+
+# --- 中断处理 ---
+
+@test "_cleanup_on_interrupt survives a second termination signal and finishes the rollback" {
+    # 回归：处理函数曾先 llama_cleanup_trap 再回滚——回滚期间再按一次 Ctrl-C，
+    # 解除后的信号按默认处置直接杀死脚本，回滚停在中途且没有任何提示。
+    # 用 SIGTERM 而非 SIGINT 复现：bats 的测试 shell 未开启作业控制，其后台作业
+    # 启动时即忽略 SIGINT（POSIX 规定，进入 shell 时被忽略的信号无法再设 trap）；
+    # "处理函数运行期间再次到达终止信号"的机制对两者相同
+    local driver="${TEST_TMPDIR}/driver.sh"
+    cat > "$driver" <<'DRV'
+#!/bin/bash
+_LLAMA_SOURCE_ONLY=1 source "$1/update.sh"
+_rollback() { echo "ROLLBACK-START"; sleep 2; echo "ROLLBACK-DONE"; }
+_ensure_lock_for_rollback() { return 0; }
+current_commit=abc1234
+trap '_cleanup_on_interrupt 143' INT TERM HUP
+echo "READY"
+sleep 30
+DRV
+    env -i HOME="${TEST_TMPDIR}" PATH=/usr/bin:/bin LLAMA_CPP_SRC="${TEST_TMPDIR}/llama.cpp" \
+        LOCK_FILE="${TEST_TMPDIR}/test.lock" bash "$driver" "${BATS_TEST_DIRNAME}/.." \
+        > "${TEST_TMPDIR}/out.txt" 2>&1 &
+    local pid=$!
+    local i
+    for i in $(seq 1 50); do
+        grep -q "READY" "${TEST_TMPDIR}/out.txt" 2>/dev/null && break
+        sleep 0.1
+    done
+    local child
+    local rc=0
+    child=$(pgrep -P "$pid" | head -n 1)
+    kill -TERM "$pid" "$child" 2>/dev/null    # 第一次终止信号：脚本与其前台子进程
+    sleep 0.5
+    child=$(pgrep -P "$pid" | head -n 1)
+    kill -TERM "$pid" "$child" 2>/dev/null    # 第二次终止信号：落在回滚期间
+    wait "$pid" || rc=$?
+    if [ "$rc" -ne 143 ] || ! grep -q "ROLLBACK-DONE" "${TEST_TMPDIR}/out.txt"; then
+        echo "rc=$rc"; cat "${TEST_TMPDIR}/out.txt"
+        return 1
+    fi
+}
+
+@test "_cleanup_on_interrupt stops a running build child before rolling back" {
+    # 回归：`bash build.sh` 曾是前台子进程——只发给 update.sh 自身 PID 的 SIGTERM
+    # 要等子进程结束才触发 trap。后台启动 + wait 后，trap 即时执行、停止子进程、回滚
+    local driver="${TEST_TMPDIR}/driver.sh"
+    cat > "$driver" <<'DRV'
+#!/bin/bash
+_LLAMA_SOURCE_ONLY=1 source "$1/update.sh"
+llama_release_lock() { return 0; }
+_rollback() { echo "ROLLBACK-CALLED"; }
+_ensure_lock_for_rollback() { return 0; }
+current_commit=abc1234; need_source_update=1; release_tag=b9000
+# 与 _update_source 相同的 trap 注册（_build_with_rollback 自身不注册，由 main 的
+# _update_source 阶段完成——这里只驱动构建阶段）
+trap '_cleanup_on_interrupt 143' INT TERM HUP
+_build_with_rollback
+DRV
+    local stub_build="${TEST_TMPDIR}/build.sh"
+    cat > "$stub_build" <<'BLD'
+#!/bin/bash
+sleep 300 &
+n=$!
+echo "CHILD-UP $n"
+wait "$n"
+BLD
+    chmod +x "$stub_build"
+    # BUILD_SCRIPT 是 readonly：在 update.sh 顶层之后无法改写，故以 PATH 上的 bash 桩
+    # 转发到桩 build.sh
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    mkdir -p "$mock_dir"
+    _make_stub_exec "${mock_dir}/bash" "exec /bin/bash '${stub_build}'"
+    env -i HOME="${TEST_TMPDIR}" PATH="${mock_dir}:/usr/bin:/bin" LLAMA_CPP_SRC="${TEST_TMPDIR}/llama.cpp" \
+        LOCK_FILE="${TEST_TMPDIR}/test.lock" /bin/bash "$driver" "${BATS_TEST_DIRNAME}/.." \
+        > "${TEST_TMPDIR}/out.txt" 2>&1 &
+    local pid=$!
+    local i ninja_pid
+    for i in $(seq 1 50); do
+        ninja_pid=$(sed -n 's/^CHILD-UP //p' "${TEST_TMPDIR}/out.txt" 2>/dev/null | head -n 1)
+        [[ -n "$ninja_pid" ]] && break
+        sleep 0.1
+    done
+    [[ -n "$ninja_pid" ]]
+    local rc=0
+    kill -TERM "$pid"        # 仅发给 update.sh 所在的 bash 进程
+    wait "$pid" || rc=$?
+    if [ "$rc" -ne 143 ] || ! grep -q "ROLLBACK-CALLED" "${TEST_TMPDIR}/out.txt"; then
+        echo "rc=$rc"; cat "${TEST_TMPDIR}/out.txt"
+        kill -KILL "$ninja_pid" 2>/dev/null
+        return 1
+    fi
+    # 子进程树已停止：桩 build.sh 的后代（sleep）不再存活
+    if kill -0 "$ninja_pid" 2>/dev/null; then
+        kill -KILL "$ninja_pid" 2>/dev/null
+        false
+    fi
+}
+
+@test "_update_source arms SIGHUP alongside SIGINT/SIGTERM" {
+    # 终端关闭/SSH 断线投递 SIGHUP：此前不在 trap 列表里，脚本按默认处置直接死亡，
+    # 已切换的源码不回滚
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/src_repo"
+    local origin_repo="${TEST_TMPDIR}/origin.git"
+    mkdir -p "$fake_repo"
+    _init_git_repo "$fake_repo"
+    git -C "$fake_repo" tag b4000
+    git clone -q --bare "$fake_repo" "$origin_repo"
+    git -C "$fake_repo" remote add origin "$origin_repo"
+    LLAMA_CPP_SRC="$fake_repo"
+    _session_capture_current
+    _session_set_target "b4000" ""
+    _update_source > /dev/null 2>&1
+    local handler
+    handler=$(trap -p SIGHUP 2>&1 || true)
+    [[ "$handler" =~ "_cleanup_on_interrupt 129" ]]
+    llama_cleanup_trap
+    handler=$(trap -p SIGHUP 2>&1 || true)
+    [[ "$handler" == "" ]]
+}
+
+# --- release 查询期间中断：临时文件不遗留 ---
+# Usage: _assert_release_tmp_removed <parent-only|group>
+# 以慢速 curl 桩驱动 _resolve_target（经 seam 走 curl adapter），查询进行中发 SIGTERM：
+# parent-only 只发给 update.sh 所在进程（kill <pid> / 只信号主进程的监管器），
+# group 发给整个进程组（终端 Ctrl-C 的信号投递形态）。两种情形下父 shell 创建的
+# llama_release.*.json 都必须被退出漏斗删除。
+_assert_release_tmp_removed() {
+    local mode="$1"
+    local driver="${TEST_TMPDIR}/driver.sh"
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    local tmpdir="${TEST_TMPDIR}/tmpdir"
+    mkdir -p "$mock_dir" "$tmpdir"
+    _make_stub_exec "${mock_dir}/gh" "exit 1"
+    cat > "${mock_dir}/curl" <<'CURL'
+#!/bin/bash
+tmp=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o) tmp="$2"; shift 2 ;;
+        -w|-H) shift 2 ;;
+        --*) shift ;;
+        *) shift ;;
+    esac
+done
+# 与真实 curl 一致：传输开始前就打开输出文件——之后路径被 unlink 也不会重新出现
+exec 3>"$tmp"
+echo "$$ $tmp" >> "$CURL_STUB_LOG"
+sleep 4
+printf '%s' '{"tag_name":"b9000","target_commitish":"abc123def4567890abc123def4567890abc12345","published_at":"2026-01-01T00:00:00Z","html_url":"https://example.invalid/x"}' >&3
+echo 200
+CURL
+    chmod +x "${mock_dir}/curl"
+    cat > "$driver" <<'DRV'
+#!/bin/bash
+# 模拟 update.sh 的只读阶段：持锁 → 只读阶段 trap → release 查询
+_LLAMA_SOURCE_ONLY=1 source "$1/update.sh"
+LLAMA_CPP_SRC="$2"
+LOCK_FILE="$3"
+export TMPDIR="$4"
+CURL_STUB_LOG="$5"
+export CURL_STUB_LOG
+llama_acquire_lock || exit 9
+_arm_readonly_traps
+_session_capture_current
+_fetch_latest_release_gh() { return 1; }
+_resolve_target '' 0
+echo "QUERY-RETURNED"
+DRV
+    local log="${TEST_TMPDIR}/curl.log"
+    if [[ "$mode" == "group" ]]; then
+        env -i HOME="${TEST_TMPDIR}" PATH="${mock_dir}:/usr/bin:/bin" \
+            setsid /bin/bash "$driver" "${BATS_TEST_DIRNAME}/.." "${TEST_TMPDIR}/llama.cpp" \
+            "${TEST_TMPDIR}/test.lock" "$tmpdir" "$log" > "${TEST_TMPDIR}/out.txt" 2>&1 &
+    else
+        env -i HOME="${TEST_TMPDIR}" PATH="${mock_dir}:/usr/bin:/bin" \
+            /bin/bash "$driver" "${BATS_TEST_DIRNAME}/.." "${TEST_TMPDIR}/llama.cpp" \
+            "${TEST_TMPDIR}/test.lock" "$tmpdir" "$log" > "${TEST_TMPDIR}/out.txt" 2>&1 &
+    fi
+    local pid=$! i stub_pid="" tmp_path=""
+    for i in $(seq 1 100); do
+        [[ -s "$log" ]] && break
+        sleep 0.1
+    done
+    if ! read -r stub_pid tmp_path < "$log"; then
+        kill -KILL "$pid" 2>/dev/null
+        cat "${TEST_TMPDIR}/out.txt"
+        false
+    fi
+    [[ -f "$tmp_path" ]]    # 前置：查询进行中，父 shell 创建的临时文件存在
+    if [[ "$mode" == "group" ]]; then
+        kill -TERM -- "-$pid"
+    else
+        kill -TERM "$pid"
+    fi
+    local rc=0
+    wait "$pid" || rc=$?
+    if kill -0 "$stub_pid" 2>/dev/null; then
+        # parent-only 情形下 curl 桩是孤儿，仍在传输：等它结束再检查
+        for i in $(seq 1 80); do
+            kill -0 "$stub_pid" 2>/dev/null || break
+            sleep 0.1
+        done
+    fi
+    if kill -0 "$stub_pid" 2>/dev/null; then
+        kill -KILL "$stub_pid" 2>/dev/null
+        false
+    fi
+    if [ "$rc" -ne 143 ] || [[ -e "$tmp_path" ]] || [[ -n "$(ls "${tmpdir}"/llama_release.* 2>/dev/null)" ]]; then
+        echo "rc=$rc tmp=${tmp_path} exists=$([[ -e "$tmp_path" ]] && echo yes || echo no)"
+        cat "${TEST_TMPDIR}/out.txt"
+        return 1
+    fi
+}
+
+@test "SIGTERM to update.sh only during the release query removes its temp file" {
+    # 回归：curl adapter 曾在命令替换的子 shell 里登记临时文件，父 shell 的退出漏斗
+    # 看不到它——只发给父进程 PID 的 SIGTERM 会让 llama_release.*.json 遗留在 $TMPDIR
+    _assert_release_tmp_removed "parent-only"
+}
+
+@test "SIGTERM to the process group during the release query removes its temp file" {
+    _assert_release_tmp_removed "group"
+}
+
+@test "_resolve_target removes its temp file after a successful query" {
+    _load_update
+    local fake_repo="${TEST_TMPDIR}/llama.cpp"
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    mkdir -p "$mock_dir" "${TEST_TMPDIR}/tmpdir"
+    _make_stub_exec "${mock_dir}/gh" "exit 1"
+    _make_stub_exec "${mock_dir}/curl" "$(_mock_curl_response 200 '{"tag_name":"b9000","target_commitish":"abc123def4567890abc123def4567890abc12345","published_at":"2026-01-01T00:00:00Z","html_url":"https://example.invalid/x"}')"
+    export TMPDIR="${TEST_TMPDIR}/tmpdir"
+    PATH="${mock_dir}:$PATH" _resolve_target > "${TEST_TMPDIR}/out.txt"
+    [ "$release_tag" = "b9000" ]
+    [[ -z "$(ls "${TEST_TMPDIR}/tmpdir"/llama_release.* 2>/dev/null)" ]]
+    [[ -z "${_LLAMA_RUN_SILENT_TMP:-}" ]]
 }

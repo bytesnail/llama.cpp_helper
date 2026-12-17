@@ -13,6 +13,11 @@ setup() {
 }
 
 teardown() {
+    # 与 test_helper.bash 的默认 teardown 对齐：关闭可能残留的锁 fd（本文件覆盖了
+    # 默认 teardown，此前只删临时目录）
+    if [[ -n "${LOCK_FD:-}" ]]; then
+        exec {LOCK_FD}>&-
+    fi
     _teardown_tmpdir
 }
 
@@ -161,7 +166,7 @@ teardown() {
         | grep -nE 'git[[:space:]]+(clone|fetch)' \
         | grep -v '_pr_git_net' || true)
     if [ -n "$violations" ]; then
-        printf 'unguarded network git invocation(s):\n%s\n' "$violations"
+        printf '未携带低速保护的网络 git 调用:\n%s\n' "$violations"
     fi
     [ -z "$violations" ]
 }
@@ -173,4 +178,125 @@ teardown() {
     run _create_resume_hint
     [ "$status" -eq 0 ]
     [[ "$output" == *"update 29625"* ]]
+}
+
+# --- 隔离注入与 PR 锁 ---
+# Usage: _make_pr_fetch_stub <mock_dir> <src> <new_sha> [lock] [probe_log]
+# git 桩：fetch 调用不触网，改为把本地分支 pr-7 直接指到 <new_sha>；给定 <lock> 时
+# 在 fetch 期间探测 PR 锁是否被持有（flock -n 试锁）；其余子命令委托真 git
+_make_pr_fetch_stub() {
+    local mock_dir="$1" src="$2" new_sha="$3"
+    local lock="${4:-}" probe="${5:-}"
+    mkdir -p "$mock_dir"
+    local real_git
+    real_git=$(command -v git)
+    cat > "${mock_dir}/git" <<MOCK
+#!/bin/bash
+for a in "\$@"; do
+    if [[ "\$a" == "fetch" ]]; then
+        if [[ -n "${lock}" ]]; then
+            if flock -n '${lock}' true 2>/dev/null; then echo "fetch:lock=free" >> '${probe}'; else echo "fetch:lock=held" >> '${probe}'; fi
+        fi
+        exec '${real_git}' -C '${src}' update-ref refs/heads/pr-7 '${new_sha}'
+    fi
+done
+exec '${real_git}' "\$@"
+MOCK
+    chmod +x "${mock_dir}/git"
+}
+
+@test "_run_build launches build.sh with the injected isolation paths" {
+    # 回归：此前用命令前缀赋值注入 LOCK_FILE，而 config.sh 已把它声明为 readonly——
+    # bash 报 "readonly variable" 并在 set -e 下中止，build.sh 从未启动，三个子命令
+    # 全部无法构建（已实证）。BUILD_BIN_DIR/BUILD_STAMP 也须一并注入，否则用户为
+    # 主环境 export 的同名变量会被 PR 构建继承
+    _load_pr_env
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    local run_dir="${TEST_TMPDIR}/run"
+    local log="${TEST_TMPDIR}/build_env.log"
+    mkdir -p "$mock_dir" "$run_dir"
+    # bash 桩：只把与本功能相关的五个变量写入日志（不导出其他环境内容）
+    _make_stub_exec "${mock_dir}/bash" "env | grep -E '^(LLAMA_CPP_SRC|BUILD_DIR|BUILD_BIN_DIR|BUILD_STAMP|LOCK_FILE)=' | sort > '$log'"
+    pr_number="29625"
+    local pr_src="${TEST_TMPDIR}/pr-src"
+    XDG_RUNTIME_DIR="$run_dir" PATH="${mock_dir}:$PATH" run _run_build 0
+    [ "$status" -eq 0 ]
+    grep -qx "LLAMA_CPP_SRC=${pr_src}" "$log"
+    grep -qx "BUILD_DIR=${pr_src}/build" "$log"
+    grep -qx "BUILD_BIN_DIR=${pr_src}/build/bin" "$log"
+    grep -qx "BUILD_STAMP=${pr_src}/build/.build-stamp" "$log"
+    grep -qx "LOCK_FILE=${run_dir}/llama_cpp_helper-pr29625-${UID}.lock" "$log"
+}
+
+@test "_cmd_update holds the PR lock across fetch/checkout and releases it before the build" {
+    # 回归：fetch/checkout 曾在 PR 锁外执行——同一 PR 的另一次 update 可以在 build.sh
+    # 持锁编译期间切换共享的源码树，运行中的 ninja 产出混合版本的二进制（已实证）
+    _load_pr_env
+    local src="${TEST_TMPDIR}/pr-repo"
+    local run_dir="${TEST_TMPDIR}/run"
+    mkdir -p "$src" "$run_dir"
+    _init_git_repo "$src"
+    git -C "$src" commit --allow-empty -q -m c2
+    local new_sha
+    new_sha=$(git -C "$src" rev-parse HEAD)
+    git -C "$src" checkout -q HEAD~1
+    local lock="${run_dir}/llama_cpp_helper-pr7-${UID}.lock"
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    local probe="${TEST_TMPDIR}/probe.log"
+    _make_pr_fetch_stub "$mock_dir" "$src" "$new_sha" "$lock" "$probe"
+    _make_stub_exec "${mock_dir}/bash" "if flock -n '${lock}' true 2>/dev/null; then echo 'build:lock=free'; else echo 'build:lock=held'; fi"
+    pr_number="7"
+    pr_src="$src"
+    XDG_RUNTIME_DIR="$run_dir" PATH="${mock_dir}:$PATH" run _cmd_update
+    [ "$status" -eq 0 ]
+    grep -qx "fetch:lock=held" "$probe"
+    [[ "$output" == *"build:lock=free"* ]]
+    [ "$(git -C "$src" rev-parse HEAD)" = "$new_sha" ]
+    [[ -z "$(git -C "$src" symbolic-ref -q HEAD)" ]]   # detached HEAD
+}
+
+@test "_cmd_update refuses to run while another process holds the PR lock" {
+    _load_pr_env
+    local src="${TEST_TMPDIR}/pr-repo"
+    local run_dir="${TEST_TMPDIR}/run"
+    mkdir -p "$src" "$run_dir"
+    _init_git_repo "$src"
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    _make_pr_fetch_stub "$mock_dir" "$src" "$(git -C "$src" rev-parse HEAD)"
+    _make_stub_exec "${mock_dir}/bash" "echo BUILD-RAN"
+    pr_number="7"
+    pr_src="$src"
+    XDG_RUNTIME_DIR="$run_dir"
+    llama_acquire_lock "$(_pr_lock_file "$pr_number")"   # 测试 shell 充当持锁进程
+    PATH="${mock_dir}:$PATH" run _cmd_update
+    llama_release_lock
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"另一个进程正在运行"* ]]
+    [[ "$output" != *"BUILD-RAN"* ]]
+}
+
+@test "_cmd_update detaches HEAD when it sits on the script-created PR branch" {
+    # 回归：用户切到 pr-<N> 分支调试后，git 拒绝 fetch 更新已检出分支，报错文案却
+    # 指向网络/PR 号是否存在（已实证）
+    _load_pr_env
+    local src="${TEST_TMPDIR}/pr-repo"
+    local run_dir="${TEST_TMPDIR}/run"
+    mkdir -p "$src" "$run_dir"
+    _init_git_repo "$src"
+    git -C "$src" commit --allow-empty -q -m c2
+    local new_sha
+    new_sha=$(git -C "$src" rev-parse HEAD)
+    git -C "$src" checkout -q -b pr-7 HEAD~1
+    local mock_dir="${TEST_TMPDIR}/mockbin"
+    _make_pr_fetch_stub "$mock_dir" "$src" "$new_sha"
+    _make_stub_exec "${mock_dir}/bash" "echo BUILD-RAN"
+    pr_number="7"
+    pr_src="$src"
+    XDG_RUNTIME_DIR="$run_dir" PATH="${mock_dir}:$PATH" run _cmd_update
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"先脱离为 detached HEAD"* ]]
+    [[ "$output" != *"拉取 PR head 失败"* ]]
+    [[ "$output" == *"BUILD-RAN"* ]]
+    [ "$(git -C "$src" rev-parse HEAD)" = "$new_sha" ]
+    [[ -z "$(git -C "$src" symbolic-ref -q HEAD)" ]]
 }

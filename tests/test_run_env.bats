@@ -94,7 +94,9 @@ load test_helper
     [[ "$output" =~ "未知" ]]
 }
 
-@test "run_env.sh duplicate source guard prevents re-sourcing" {
+@test "run_env.sh tolerates being sourced twice in one shell" {
+    # 注：run_env.sh 不设防重复 source 守卫——它是可重复执行的命令（见下方"可再次 source"
+    # 系列用例），二次 source 必须仍然有效
     run bash -c "source '${BATS_TEST_DIRNAME}/../run_env.sh' 2>/dev/null && source '${BATS_TEST_DIRNAME}/../run_env.sh' 2>/dev/null && echo SOURCED_TWICE"
     [ "$status" -eq 0 ]
     [[ "$output" == *"SOURCED_TWICE"* ]]
@@ -173,4 +175,81 @@ load test_helper
     "
     [ "$status" -eq 0 ]
     [[ "$output" == *SURVIVED* ]]
+}
+
+# --- 可再次 source（不设防重复守卫）---
+@test "run_env.sh can be sourced again in the same shell after an info mode" {
+    # 回归：防重复 source 守卫在解析参数前就置位且从不清除——先 --status/--help/
+    # --version 之后，同一 shell 的 `source run_env.sh` 静默 no-op，GGML_CUDA_P2P
+    # 不被设置（已实证）。三次 source 都在主 shell 中执行（输出重定向到文件，
+    # 不能用命令替换/管道——那会把 source 放进子 shell）
+    run env CONDA_AUTO_ACTIVATE=0 bash -c "
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --version > '${TEST_TMPDIR}/f1'
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --version > '${TEST_TMPDIR}/f2'
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --status > '${TEST_TMPDIR}/f3'
+        echo \"V1=\$(cat '${TEST_TMPDIR}/f1') V2=\$(cat '${TEST_TMPDIR}/f2') V3=\$(grep -c GGML_CUDA_P2P '${TEST_TMPDIR}/f3')\"
+    "
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"V2=llama.cpp_helper"* ]]
+    [[ "$output" == *"V3=1"* ]]
+}
+
+@test "run_env.sh re-applies GGML_CUDA_P2P after the user unsets it" {
+    # 脚本自己提示"关闭请 unset GGML_CUDA_P2P"——之后重新 source 必须能重新启用
+    run env CONDA_AUTO_ACTIVATE=0 bash -c "
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' >/dev/null 2>&1
+        unset GGML_CUDA_P2P
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' >/dev/null 2>&1
+        echo \"P2P=\${GGML_CUDA_P2P:-unset}\"
+    "
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"P2P=1"* ]]
+}
+
+@test "run_env.sh reports an unknown option even after an earlier source" {
+    run env CONDA_AUTO_ACTIVATE=0 bash -c "
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --version >/dev/null
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --bogus
+    "
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"未知选项"* ]]
+}
+
+@test "repeated source of run_env.sh keeps the parent's color variables" {
+    # 回归：去掉防重复守卫后，common.sh 的二次 source 是 no-op（颜色未重新保存）——
+    # 末尾的 llama_restore_colors 若拿到空保存槽会把用户预设的 RED 等 unset
+    run env CONDA_AUTO_ACTIVATE=0 bash -c "
+        RED=user_custom
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --status >/dev/null 2>&1
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --status >/dev/null 2>&1
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' >/dev/null 2>&1
+        echo \"RED=\$RED\"
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "RED=user_custom" ]
+}
+
+@test "repeated source of run_env.sh survives a set -e parent with positional parameters" {
+    run env CONDA_AUTO_ACTIVATE=0 bash -c "
+        set -e
+        set -- --verbose
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --version >/dev/null
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --status >/dev/null
+        source '${BATS_TEST_DIRNAME}/../run_env.sh' --version >/dev/null
+        echo SURVIVED
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "SURVIVED" ]
+}
+
+@test "run_env.sh activates the config.sh default env when CONDA_ENV_NAME is unset" {
+    # 回归：llama_activate_conda 的回退值是 base，而 config.sh 的默认环境名 llama.cpp
+    # 只被 build.sh/update.sh 加载——source run_env.sh 会把当前环境强行切到 base（已实证）
+    local mock_base="${TEST_TMPDIR}/mock_conda"
+    _make_mock_conda "$mock_base" 0 "${TEST_TMPDIR}/activate.log"
+    unset CONDA_ENV_NAME
+    run env CONDA_EXE="${mock_base}/bin/conda" CONDA_DEFAULT_ENV=work CONDA_AUTO_ACTIVATE=1 \
+        bash -c "source '${BATS_TEST_DIRNAME}/../run_env.sh' >/dev/null 2>&1"
+    [ "$status" -eq 0 ]
+    grep -qx "activate llama.cpp" "${TEST_TMPDIR}/activate.log"
 }

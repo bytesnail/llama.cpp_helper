@@ -17,12 +17,11 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     exit 1
 fi
 
-# 防止重复 source
-_LLAMA_RUN_ENV_SOURCED=${_LLAMA_RUN_ENV_SOURCED:-0}
-if [[ "$_LLAMA_RUN_ENV_SOURCED" -eq 1 ]]; then
-    return 0 2>/dev/null || true
-fi
-_LLAMA_RUN_ENV_SOURCED=1
+# 不设 _LLAMA_RUN_ENV_SOURCED 防重复 source 守卫（与 common.sh/config.sh/入口脚本
+# 不同）：本脚本是可重复执行的命令而非函数库——每次执行末尾都会卸载自身的全部函数
+# 与变量，守卫若在首次执行时置位且不清除，同一 shell 的第二次 `source run_env.sh ...`
+# （--status/--help/--version/重新加载）会静默变成 no-op：零输出、返回 0、
+# GGML_CUDA_P2P 不被设置（已实证）。
 
 # 本脚本设计为 source 使用；未启用 set -euo pipefail
 # 因为 source 时退出会杀死父 shell
@@ -30,7 +29,9 @@ _LLAMA_RUN_ENV_SOURCED=1
 # 引导：查找并 source common.sh（共享辅助函数尚不可用）
 # 颜色变量由 common.sh 统一管理（_LLAMA_COLOR_VARS 为单一来源）；
 # 退出时由 llama_restore_colors 清理，不污染父 shell。
-_llama_boot_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
+# readlink -f 先解析符号链接：经符号链接 source（如 ~/.local/bin/llama-env → 本文件）
+# 时 BASH_SOURCE[0] 是链接所在目录，会找不到同目录的 common.sh（已实证）
+_llama_boot_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" >/dev/null && pwd)"
 if [[ ! -f "${_llama_boot_dir}/common.sh" ]]; then
     # shellcheck disable=SC2317
     echo "[ERROR] 未找到 common.sh: ${_llama_boot_dir}/common.sh" >&2
@@ -39,6 +40,20 @@ if [[ ! -f "${_llama_boot_dir}/common.sh" ]]; then
 fi
 # shellcheck source=/dev/null
 source "${_llama_boot_dir}/common.sh"
+# 显式重载颜色：父 shell 已加载过 common.sh 时上面的 source 是 no-op（防重复守卫），
+# 颜色既未重新保存也未按当前 tty 重新定义；llama_load_colors 在保存槽待恢复时只
+# 重定义、否则先保存当前值——保证重复 source 后 llama_restore_colors 仍恢复父 shell
+# 原值，而不是把用户预设的 RED 等变量 unset
+llama_load_colors
+
+# Usage: _llama_run_env_config <var_name>
+# 经子 shell 从 config.sh 读取单个变量（run_env.sh 刻意不 source config.sh：其
+# readonly 变量/数组会灌入父 shell 且无法 unset）。字段名经 argv 传入。
+_llama_run_env_config() {
+    local self="${BASH_SOURCE[0]}"
+    bash -c 'source "$1/config.sh" 2>/dev/null; printf %s "${!2:-}"' _ \
+        "$(cd "$(dirname "$(readlink -f "$self" 2>/dev/null || echo "$self")")" >/dev/null && pwd)" "$1"
+}
 
 # 版本号不在 source 时急切提取：只有 --version 分支消费 LLAMA_HELPER_VERSION，
 # 提取逻辑移入 _llama_run_env_main 的该分支（见下）——日常 source 热路径不再为罕见分支
@@ -121,7 +136,8 @@ _llama_run_env_main() {
                 # 声明经动态作用域供 llama_show_version 读取，_llama_run_env_main 返回后即
                 # 销毁，不残留父 shell
                 local LLAMA_HELPER_VERSION
-                LLAMA_HELPER_VERSION=$(bash -c 'source "$1/config.sh" 2>/dev/null; printf %s "${LLAMA_HELPER_VERSION:-unknown}"' _ "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)")
+                LLAMA_HELPER_VERSION=$(_llama_run_env_config LLAMA_HELPER_VERSION)
+                [[ -n "$LLAMA_HELPER_VERSION" ]] || LLAMA_HELPER_VERSION="unknown"
                 llama_show_version
                 return 0
                 ;;
@@ -154,7 +170,16 @@ _llama_run_env_main() {
     # --- 设置环境变量 --------------------------------------------
     llama_step "设置 llama.cpp 运行环境"
 
-    # 激活 conda 环境（如果可用）
+    # 激活 conda 环境（如果可用）。目标环境名与 build.sh/update.sh 用同一默认值：
+    # CONDA_ENV_NAME 的默认 llama.cpp 只在 config.sh 定义，而本脚本不 source
+    # config.sh——未设置时 llama_activate_conda 会回落到 base，把用户当前激活的
+    # 环境（如 llama.cpp）强行切走（已实证）。未设置时经子 shell 读取默认值并以
+    # local 覆盖：llama_activate_conda 经动态作用域读到它，本函数返回即消失
+    if [[ -z "${CONDA_ENV_NAME:-}" ]]; then
+        local CONDA_ENV_NAME
+        CONDA_ENV_NAME=$(_llama_run_env_config CONDA_ENV_NAME)
+        CONDA_ENV_NAME="${CONDA_ENV_NAME:-base}"
+    fi
     llama_activate_conda
     # 检测 GPU
     local gpu_count
@@ -222,7 +247,7 @@ llama_restore_colors
 # 原件一并销毁（已实证：父脚本的 main() source 一次即丢失）——前缀使命名
 # 碰撞在结构上不可能，清理本身因此安全
 unset -f _llama_run_env_main _llama_run_env_show_help _llama_run_env_show_vars _llama_run_env_sorted_var_names \
-    _llama_run_env_var_value _llama_run_env_var_sem _llama_run_env_var_desc
+    _llama_run_env_var_value _llama_run_env_var_sem _llama_run_env_var_desc _llama_run_env_config
 unset _LLAMA_RUN_ENV_VARS
 
 # _llama_run_env_rc 也要清除（实测曾残留父 shell）——但 llama_return_or_exit 仍需它，
