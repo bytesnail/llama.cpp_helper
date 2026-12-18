@@ -270,13 +270,20 @@ source run_env.sh --status  # 查看硬件信息 + 环境变量 + GPU 运行时�
 | `CMAKE_BUILD_TYPE` | `Release` | 构建类型 |
 | `CMAKE_CUDA_ARCHITECTURES` | `75` | CUDA 目标架构 (sm_75) |
 | `CMAKE_CUDA_FLAGS` | `--threads=0` | CUDA 编译附加参数 |
-| `GGML_CUDA_FA_ALL_QUANTS` | `ON` | 全量化 FlashAttention |
-| `GGML_CUDA_GRAPHS` | `OFF` | CUDA graphs（固定 shape 推理受益，默认保持上游） |
-| `GGML_NATIVE` | `ON` | 本机 CPU 优化 |
-| `GGML_BLAS` | `ON` | 启用 BLAS |
-| `GGML_BLAS_VENDOR` | `OpenBLAS` | BLAS 库供应商 |
 | `GGML_CUDA` | `ON` | 启用 CUDA 支持 |
+| `GGML_CUDA_FA` | `ON` | 编译 FlashAttention CUDA 内核（GPU/混合部署长上下文必需） |
+| `GGML_CUDA_FA_QUANTS` | `all` | FlashAttention 编译全部 K/V 类型组合（8×8，含量化 KV cache）；替代已弃用的 `GGML_CUDA_FA_ALL_QUANTS`（v1.2.0 起报 deprecated 警告） |
+| `GGML_CUDA_GRAPHS` | `ON` | CUDA graphs（编译期开关；上游默认 ON，Volta+ 含 sm_75 支持，降低逐 token 内核发射开销；不兼容节点运行时回退逐节点执行） |
+| `GGML_CUDA_NCCL` | `ON` | 多 GPU 集合通信（`tensor` 分片模式跨卡归约依赖；conda 环境提供 NCCL，缺失时 CMake 告警降级） |
+| `GGML_NATIVE` | `ON` | 本机 CPU 优化（`-march=native`：Broadwell / AVX2+FMA+F16C+BMI2） |
+| `GGML_BLAS` | `ON` | 启用 BLAS（CPU prompt processing 加速） |
+| `GGML_BLAS_VENDOR` | `OpenBLAS` | BLAS 库供应商 |
+| `GGML_OPENMP` | `ON` | CPU 后端 OpenMP 多线程 |
+| `GGML_CPU_REPACK` | `ON` | 量化权重（Q4_0/Q4_K/Q8_0 等）运行期重排为 SIMD 优化布局 |
+| `GGML_LLAMAFILE` | `ON` | llamafile CPU 矩阵内核（加速 CPU 推理） |
 | `LLAMA_BUILD_TESTS` | `OFF` | 构建 llama.cpp 自身测试（默认 OFF 节省编译时间） |
+
+> **conda 编译标志清理：** conda 激活脚本（`activate-gcc/gxx_linux-64.sh`）会向 `CFLAGS`/`CXXFLAGS` 注入 `-march=nocona -mtune=haswell -O2 -fstack-protector-strong` 等 conda-forge 通用标志。`build.sh` 在激活后经 `_sanitize_compiler_flags_env` 剔除架构/调优/优化级别/栈保护标志（保留 include 路径），避免 `-mtune=haswell` 压过 `GGML_NATIVE=ON` 的 native 调优、`-O2` 依赖参数顺序才被 Release 的 `-O3` 覆盖，并移除 CPU 热路径上的栈保护开销。清理不区分标志来源：即便是调用者在 `CFLAGS`/`CXXFLAGS` 中自带的 `-march=`/`-mtune=`/`-O*`/`-fstack-protector*` 也会被移除，构建优化统一由本表旋钮（`GGML_NATIVE`、`CMAKE_BUILD_TYPE` 等）控制。
 
 **固定构建选项**（不可通过环境变量覆盖；`REQUIRED_BINARIES` 定义于 `config.sh`）：
 
@@ -292,7 +299,7 @@ source run_env.sh --status  # 查看硬件信息 + 环境变量 + GPU 运行时�
 | `REPO_URL` | `https://github.com/ggml-org/llama.cpp` | GitHub 仓库 URL（update.sh remote 验证） |
 | `BUILD_DIR` / `BUILD_BIN_DIR` / `BUILD_STAMP` | `${LLAMA_CPP_SRC}/build` 及其子路径 | 构建产物布局（写方 build.sh 与读方 common.sh/update.sh 的共享协议） |
 | `LLAMA_UI_ASSET_CACHE_DIR` | 本项目根 `.cache/ui-assets`（从 config.sh 自身位置派生） | UI 资产持久缓存：build.sh 按源码 HEAD 快照/恢复 provisioning 产物（dist.tar.gz / .ui-stamp / dist；v1.2.0 起目录为 `build/ui/apps/chat`，旧版本 `build/tools/ui`，按源码布局探测），全量清理后离线恢复，规避 HF 下载超时。可用环境变量覆盖；生产/PR 环境共用、按 HEAD 天然隔离。目录已入 `.gitignore`，但 `git clean -xfd` 会连带删除，删后下次构建需重新过 HF 下载 |
-| `LLAMA_CMAKE_KNOBS` | 上表 10 个构建变量名 | 构建旋钮表：build.sh 按此表循环生成 cmake `-D` 透传参数 |
+| `LLAMA_CMAKE_KNOBS` | 上表全部 15 个构建变量名 | 构建旋钮表：build.sh 按此表循环生成 cmake `-D` 透传参数 |
 **使用示例：**
 
 ```bash
@@ -339,7 +346,7 @@ CONDA_ENV_NAME=llama-cpp source run_env.sh
 CURL_CONNECT_TIMEOUT=30 CURL_MAX_TIME=60 bash update.sh
 ```
 
-> 另有 host 工具链查找目录 `LLAMA_HOST_TOOLCHAIN_BIN`（默认 `/usr/bin`，见 `config.sh`）：conda 激活后其 env bin 中的交叉 binutils 裸名 `ld`/`as` 会劫持系统 gcc 的链接，`build.sh` 经 `COMPILER_PATH` 把 gcc 子程序查找钉到该目录；同时优先从该目录解析 `gcc`/`g++` 并传入 `CMAKE_CUDA_HOST_COMPILER`，避免 conda 环境裸名 `gcc`/`g++` 劫持编译器选择导致系统 OpenBLAS 探测失败及 nvcc host 编译器不一致。conda 的 cuda-nvcc 激活脚本会向 `NVCC_PREPEND_FLAGS` 注入 `-ccbin=<conda c++>`，与上述 `CMAKE_CUDA_HOST_COMPILER` 冲突时 nvcc 会逐条打印 `incompatible redefinition for option 'compiler-bindir'` 告警；`build.sh` 把其中的 `-ccbin`/`--compiler-bindir` 统一改写为已解析的 host `g++`，其余 flags 保留。
+> 另有 host 工具链查找目录 `LLAMA_HOST_TOOLCHAIN_BIN`（默认 `/usr/bin`，见 `config.sh`）：conda 激活后其 env bin 中的交叉 binutils 裸名 `ld`/`as` 会劫持系统 gcc 的链接，`build.sh` 经 `COMPILER_PATH` 把 gcc 子程序查找钉到该目录；同时优先从该目录解析 `gcc`/`g++` 并传入 `CMAKE_CUDA_HOST_COMPILER`，避免 conda 环境裸名 `gcc`/`g++` 劫持编译器选择导致系统 OpenBLAS 探测失败及 nvcc host 编译器不一致。conda 的 cuda-nvcc 激活脚本会向 `NVCC_PREPEND_FLAGS` 注入 `-ccbin=<conda c++>`，与上述 `CMAKE_CUDA_HOST_COMPILER` 冲突时 nvcc 会逐条打印 `incompatible redefinition for option 'compiler-bindir'` 告警；`build.sh` 把其中的 `-ccbin`/`--compiler-bindir` 统一改写为已解析的 host `g++`，其余 flags 保留。conda 激活脚本向 `CFLAGS`/`CXXFLAGS` 注入的 conda-forge 通用标志由 `_sanitize_compiler_flags_env` 清理（见[构建配置](#构建配置)）。
 
 ### 运行时环境变量
 
@@ -359,7 +366,7 @@ CURL_CONNECT_TIMEOUT=30 CURL_MAX_TIME=60 bash update.sh
 |------|------|
 | `GGML_CUDA_ENABLE_UNIFIED_MEMORY` | 统一内存应急：模型+KV 超出双卡 44GB 显存 OOM 时临时开启。对离散 GPU 性能有害（x86 无缓存一致性，页迁移慢速），勿常态启用 |
 | `GGML_CUDA_NO_PINNED=1` | 规避主机锁页内存受限 / `cudaMallocHost` 分配失败；代价是 CPU↔GPU 传输带宽下降 |
-| `GGML_CUDA_GRAPH_OPT=1` | CUDA 图调度优化——**本机构建无效**：`GGML_CUDA_GRAPHS=OFF` 未编译 CUDA graphs，且该优化仅单卡生效 |
+| `GGML_CUDA_GRAPH_OPT=1` | CUDA 图调度优化（运行时开关，默认关闭）：在已编译的 CUDA graphs 上启用额外并发流重排；本构建已通过 `GGML_CUDA_GRAPHS=ON` 编译 CUDA graphs，是否开启按模型/部署拓扑实测决定（v0.3.0 文档称仅单卡生效，v1.2.0 已移除该断言，见上游 #18496） |
 
 ### 多 GPU 说明（2× RTX 2080 Ti NVLink）
 
@@ -367,7 +374,7 @@ CURL_CONNECT_TIMEOUT=30 CURL_MAX_TIME=60 bash update.sh
 |------|------|
 | 默认模式 | `layer` 流水线并行（上游默认）：每卡持有一段连续层，跨卡通信最少，prefill 快、批量吞吐高 |
 | `tensor` 模式（实验性） | `--split-mode tensor`：权重与 KV 均按卡切分、每层多次跨卡归约，token 生成延迟最低。约束：必须 `-fa`；KV cache 必须非量化（f32/f16/bf16）；MoE/混合与 Mamba 系架构不支持 |
-| NCCL | 已启用（conda 包 `nccl` 2.32.7.1，经 RPATH 免激活解析；版本以 [envs/llama.cpp/README.md](envs/llama.cpp/README.md) 为准）。仅 `tensor` 模式的跨卡归约使用；`layer` 流水线不经 NCCL |
+| NCCL | 已启用（`GGML_CUDA_NCCL=ON`；conda 包 `nccl` 2.32.7.1，经 RPATH 免激活解析；版本以 [envs/llama.cpp/README.md](envs/llama.cpp/README.md) 为准）。仅 `tensor` 模式的跨卡归约使用；`layer` 流水线不经 NCCL |
 | P2P 直传 | 运行前 `source run_env.sh` 设置 `GGML_CUDA_P2P=1`（存在性语义，关闭须 `unset`） |
 
 ### 运行无需激活 conda

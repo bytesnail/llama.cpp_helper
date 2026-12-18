@@ -347,6 +347,44 @@ _normalize_nvcc_prepend_flags() {
     export NVCC_PREPEND_FLAGS="$normalized"
 }
 
+# Usage: _sanitize_compiler_flags_env
+# conda 激活脚本（activate-gcc/gxx_linux-64.sh）向 CFLAGS/CXXFLAGS 注入
+# conda-forge 通用二进制标志：-march=nocona -mtune=haswell -O2
+# -fstack-protector-strong 等。这些标志与项目构建配置冲突：
+# - GGML_NATIVE=ON 追加的 -march=native 虽覆盖 -march=nocona，但
+#   -mtune=haswell 仍然生效（实测最终 -march=broadwell / -mtune=haswell）
+# - 其余 C/C++ 目标只拿到老基线 -march=nocona
+# - -O2 与 Release 的 -O3 依赖参数顺序覆盖，CMAKE_BUILD_TYPE 覆盖时也会残留
+# - -fstack-protector-strong 给 CPU 热路径添加不必要的栈保护开销
+# 剔除 CFLAGS/CXXFLAGS 中所有架构/调优/优化级别/栈保护标志（不区分来源：
+# 构建优化由 config.sh 的 GGML_NATIVE / CMAKE_BUILD_TYPE 旋钮统一控制，
+# 调用者自带的同类标志也一并移除），保留 include 路径与其他标志
+# （conda CUDA 头文件路径也经 CFLAGS 注入）。
+_sanitize_compiler_flags_env() {
+    local var flags token normalized
+    for var in CFLAGS CXXFLAGS; do
+        flags="${!var:-}"
+        [[ -n "$flags" ]] || continue
+        local -a tokens=()
+        read -r -a tokens <<< "$flags"
+        normalized=""
+        for token in ${tokens[@]+"${tokens[@]}"}; do
+            case "$token" in
+                -march=*|-mtune=*|-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast|-Og|-fstack-protector|-fstack-protector-all|-fstack-protector-strong)
+                    ;;
+                *)
+                    normalized="${normalized:+${normalized} }${token}"
+                    ;;
+            esac
+        done
+        if [[ "$normalized" != "$flags" ]]; then
+            printf -v "$var" '%s' "$normalized"
+            export "${var?}"
+            llama_detail "已清理 conda 注入的 ${var} 标志: ${flags} -> ${normalized}"
+        fi
+    done
+}
+
 # Usage: _pin_host_toolchain
 # 激活 conda 后调用（调用点紧随 llama_activate_conda）：gcc 从 PATH 查找
 # ld/as 等子程序，conda 环境带入的交叉 binutils 裸名工具位于 env bin 最前，
@@ -540,6 +578,9 @@ main() {
     # 劫持由激活引入，钉住也须紧随其后：CMake try_compile 经环境继承，
     # nvcc 驱动 host 链接同样走 gcc 子进程——均在 CMake 配置前覆盖
     _pin_host_toolchain
+    # conda 激活注入的 CFLAGS/CXXFLAGS 会压制 GGML_NATIVE 的 native 调优与
+    # Release 的 -O3，并带入栈保护开销——在 CMake 配置前清理
+    _sanitize_compiler_flags_env
 
     llama_step "前置检查"
 

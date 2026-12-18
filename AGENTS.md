@@ -95,7 +95,8 @@ llama_return_or_exit "$_main_rc"   # source 上下文用 return，脚本上下�
 | 添加新工具函数 | `common.sh` | 遵循 `llama_` 公开 / `_` 私有两级命名 |
 | 修改配置默认值 | `config.sh` | 所有变量用 `${VAR:-default}` 模式（`CMAKE_CUDA_FLAGS` 例外：空值有意义，用 `${VAR-default}`） |
 | 修改长时子进程的信号处理 | `common.sh` → `_llama_spawn_long` / `_llama_stop_child` | 调用点：`build.sh` → `main()` 步骤 3、`update.sh` → `_build_with_rollback` |
-| 添加/删除构建旋钮 | `config.sh` → `LLAMA_CMAKE_KNOBS` | 定义变量 + 登记旋钮表；`build.sh` 循环生成 `-D`，无需改动 |
+| 添加/删除构建旋钮 | `config.sh` → `LLAMA_CMAKE_KNOBS` | 定义变量 + 登记旋钮表；`build.sh` 循环生成 `-D`，无需改动；同步更新 `tests/test_smoke.bats` 精确清单与 README 构建配置表 |
+| 清理 conda 注入的编译标志 | `build.sh` → `_sanitize_compiler_flags_env` | 在 `llama_activate_conda` 之后、CMake 配置之前调用 |
 | 修改测试 | `tests/test_<name>.bats` | 每脚本对应一个文件 |
 | 测试辅助函数 | `tests/test_helper.bash` | setup/teardown + 共享 fixture |
 | ShellCheck 规则调整 | `.shellcheckrc` | 每条 disable 有注释说明原因 |
@@ -155,6 +156,7 @@ llama_return_or_exit "$_main_rc"   # source 上下文用 return，脚本上下�
 - **命令包装**：`llama_run_silent <rc_var> <cmd...>` 临时禁用 `set -e` 运行命令并捕获输出——**恒返回 0**，退出码经 `printf -v` 写入 `<rc_var>`（必写，`set -u` 下读取安全）；调用点先 `local` 声明该变量（动态作用域下 `printf -v` 才会写入局部变量），再读取它决定失败响应（die/回滚）。误用（缺/非法变量名、保留前缀 `_lrs_`、缺命令）返回 2 大声失败——与被包装命令的失败是两类。适用边界：仅短命令（秒级，如 CMake 配置）——长时命令（ninja 编译、build.sh 子进程）必须直跑流式输出（`cmd || rc=$?` 捕获退出码），静默包装会使数十分钟构建期间控制台零输出（曾实证 update.sh 的成功运行不含 build.sh 任何一行输出）
 - **保存/恢复 errexit 必须用 `$-`**：绝不能用 `prev_opts=$(set +o)` 保存 shell 选项——bash 默认在命令替换子 shell 中重置 errexit（`shopt inherit_errexit` 默认 off），捕获到的恒为 `set +o errexit`，`eval` 恢复后会把调用者的 `set -e` 永久静默关闭。正确写法：`if [[ $- == *e* ]]; then restore_e=1; fi`（`$-` 在当前 shell 读取，`||`/`if` 豁免上下文中仍正确）。参考 `llama_run_silent`、`llama_activate_conda`
 - **conda 环境选择**：`llama_activate_conda` 中 `CONDA_ENV_NAME` 恒为权威——当前激活其他环境时强制切换；已定位 conda 但激活失败返回 1（`build.sh`/`update.sh` 的裸调用在 `set -e` 下中止；`run_env.sh` 打印错误后继续，不杀父 shell）；找不到 conda 安装才软跳过。判断"已在目标环境"必须用 `CONDA_DEFAULT_ENV`——base 的 `CONDA_PREFIX` 是安装根，basename 不是 `base`
+- **conda 编译标志清理**：conda 激活脚本还会向 `CFLAGS`/`CXXFLAGS` 注入 conda-forge 通用标志（`-march=nocona -mtune=haswell -O2 -fstack-protector-strong`）。`build.sh` 在激活后调用 `_sanitize_compiler_flags_env` 剔除架构/调优/优化级别/栈保护标志（保留 include 路径），否则 `-mtune=haswell` 会压过 `GGML_NATIVE=ON` 的 `-march=native` 调优、`-O2` 仅靠参数顺序被 Release `-O3` 覆盖，且给 CPU 热路径添加栈保护开销。剔除不区分来源（调用者自带的同类标志也会被移除），构建优化统一走 config.sh 旋钮
 - **管线赋值防护**：`var=$(cmd | cmd)` 在 `set -euo pipefail` 下，若管线可能返回非零（如 `grep` 无匹配、外部工具缺失），必须加 `|| true`——否则会中止脚本，使文档承诺的优雅降级路径（空串/0/回退）无法到达。参考 `common.sh` 中 `_llama_lscpu_field`、`llama_print_hardware_summary`、`llama_hw_cpu_*` 的实现
 - **测试提取模式**：`_LLAMA_SOURCE_ONLY=1` 允许测试 source 入口脚本时跳过锁获取和 trap 注册等副作用
 

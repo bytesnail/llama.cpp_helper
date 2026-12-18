@@ -84,11 +84,27 @@ GGML_CUDA="${GGML_CUDA:-ON}"
 # 注：GGML_CUDA_PEER_MAX_BATCH_SIZE 已移除——llama.cpp v0.3.0 的 CUDA 后端
 # 不再消费该选项（上游 #24216/#19378 重构中移除，仅 SYCL 侧还有同名），
 # 透传为无效参数；如上游恢复使用，经环境变量设置即可（CMake cache STRING）
-GGML_CUDA_FA_ALL_QUANTS="${GGML_CUDA_FA_ALL_QUANTS:-ON}"
-GGML_CUDA_GRAPHS="${GGML_CUDA_GRAPHS:-OFF}" # CUDA graphs（编译期开关；固定 shape 推理受益，默认 OFF 保持上游行为）
+# FlashAttention CUDA 内核（编译期开关，默认 ON）：GPU/混合部署的长上下文必需，
+# 关闭后注意力走非 FA 回退路径，显存占用与计算量显著上升
+GGML_CUDA_FA="${GGML_CUDA_FA:-ON}"
+# FlashAttention 编译的 K/V 缓存类型组合：all 编译全部 8×8 受支持组合（含量化
+# KV cache），未编译组合运行时回退 f16-f16 慢路径并告警。v1.2.0 起布尔选项
+# GGML_CUDA_FA_ALL_QUANTS 已弃用，等价写法为本项 = all
+GGML_CUDA_FA_QUANTS="${GGML_CUDA_FA_QUANTS:-all}"
+# CUDA graphs（编译期开关，默认 ON）：捕获并重放 GPU 计算图，降低逐 token 的
+# 内核发射开销。上游 llama.cpp 自 #9465 起默认 ON；要求 Volta+（本机 sm_75
+# 满足），不兼容节点（如需同步的 MUL_MAT_ID）运行时自动回退逐节点执行
+GGML_CUDA_GRAPHS="${GGML_CUDA_GRAPHS:-ON}"
+# NCCL（多 GPU 集合通信，默认 ON）：tensor 分片模式的跨卡归约依赖；conda 环境
+# 提供 NCCL，缺失时 CMake 仅告警并降级（layer 默认模式不依赖 NCCL）
+GGML_CUDA_NCCL="${GGML_CUDA_NCCL:-ON}"
 GGML_NATIVE="${GGML_NATIVE:-ON}"
 GGML_BLAS="${GGML_BLAS:-ON}"
 GGML_BLAS_VENDOR="${GGML_BLAS_VENDOR:-OpenBLAS}"
+# CPU 后端性能三项（显式钉住上游默认 ON，防上游默认漂移导致纯 CPU/混合部署退化）：
+GGML_OPENMP="${GGML_OPENMP:-ON}"           # CPU 后端 OpenMP 多线程
+GGML_CPU_REPACK="${GGML_CPU_REPACK:-ON}"   # 量化权重（Q4_0/Q4_K/Q8_0 等）运行期重排为 SIMD 优化布局
+GGML_LLAMAFILE="${GGML_LLAMAFILE:-ON}"     # llamafile CPU 矩阵内核（加速 CPU 推理）
 LLAMA_BUILD_TESTS="${LLAMA_BUILD_TESTS:-OFF}" # 是否构建 llama.cpp 自身测试（节省编译时间默认 OFF）
 
 # 构建旋钮表：build.sh 按此表循环生成 cmake -D 透传参数（单一事实来源）。
@@ -100,11 +116,16 @@ declare -ar LLAMA_CMAKE_KNOBS=(
     CMAKE_CUDA_ARCHITECTURES
     CMAKE_CUDA_FLAGS
     GGML_CUDA
-    GGML_CUDA_FA_ALL_QUANTS
+    GGML_CUDA_FA
+    GGML_CUDA_FA_QUANTS
     GGML_CUDA_GRAPHS
+    GGML_CUDA_NCCL
     GGML_NATIVE
     GGML_BLAS
     GGML_BLAS_VENDOR
+    GGML_OPENMP
+    GGML_CPU_REPACK
+    GGML_LLAMAFILE
     LLAMA_BUILD_TESTS
 )
 

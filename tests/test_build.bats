@@ -211,6 +211,34 @@ load test_helper
     [ "$output" = "UNSET" ]
 }
 
+@test "_sanitize_compiler_flags_env strips conda arch/tune/O/stack-protector but keeps includes" {
+    # 回归：conda 激活脚本向 CFLAGS/CXXFLAGS 注入 conda-forge 通用标志，
+    # -mtune=haswell 会压过 GGML_NATIVE 的 -march=native 调优，
+    # -O2/-fstack-protector-strong 也会干扰 Release 优化与 CPU 热路径
+    run env \
+        CFLAGS="-march=nocona -mtune=haswell -ftree-vectorize -fPIC -O2 -fstack-protector-strong -isystem /opt/conda/include -I/opt/cuda/include" \
+        CXXFLAGS="-fvisibility-inlines-hidden -march=nocona -mtune=haswell -O2 -fstack-protector-strong -fno-plt" \
+        bash -c "
+            _LLAMA_SOURCE_ONLY=1 source '${BATS_TEST_DIRNAME}/../build.sh'
+            llama_detail() { :; }
+            _sanitize_compiler_flags_env
+            printf 'C=%s\nX=%s\n' \"\$CFLAGS\" \"\$CXXFLAGS\"
+        "
+    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "C=-ftree-vectorize -fPIC -isystem /opt/conda/include -I/opt/cuda/include" ]
+    [ "${lines[1]}" = "X=-fvisibility-inlines-hidden -fno-plt" ]
+}
+
+@test "_sanitize_compiler_flags_env leaves unset CFLAGS/CXXFLAGS unset" {
+    run env -u CFLAGS -u CXXFLAGS bash -c "
+        _LLAMA_SOURCE_ONLY=1 source '${BATS_TEST_DIRNAME}/../build.sh'
+        _sanitize_compiler_flags_env
+        if [[ -n \"\${CFLAGS+x}\" || -n \"\${CXXFLAGS+x}\" ]]; then echo SET; else echo UNSET; fi
+    "
+    [ "$status" -eq 0 ]
+    [ "$output" = "UNSET" ]
+}
+
 # --- UI 资产目录探测 --------------------------------------------
 @test "_ui_asset_rel_dir detects v1.2.0 ui/apps/chat layout" {
     _load_build
